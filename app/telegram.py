@@ -11,6 +11,9 @@ from aiogram import Bot, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from sqlalchemy.dialects.postgresql import insert
+
+from app.coach_history import ReplyReference
 
 from app.config import settings
 from app.blocking_db import DBBusyError, run_db, schedule_effects_lane
@@ -897,7 +900,10 @@ def _commit_text_ingress(message, text):
                 screen = onboarding.handle_text(user, progress, text)
                 progress.last_text_message_id = message.message_id
             else:
-                db.add(ChatHistory(user_id=user_id, role="user", text=text))
+                db.execute(insert(ChatHistory).values(
+                    user_id=user_id, role="user", text=text,
+                    telegram_chat_id=message.chat.id, telegram_message_id=message.message_id,
+                ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message"))
                 log_user_event(
                     db,
                     user_id=user_id,
@@ -945,7 +951,17 @@ async def on_text(message: Message, release_ingress=None):
         await _send_setup_screen(message, user_id, screen)
         return
 
-    response = await handle_incoming_message(user_id, text)
+    reply = getattr(message, "reply_to_message", None)
+    if isinstance(reply, Message) and reply.chat.id == message.chat.id:
+        reference = ReplyReference(reply.chat.id, reply.message_id)
+    elif reply is not None or getattr(message, "external_reply", None) is not None:
+        reference = ReplyReference(None, None)
+    else:
+        reference = None
+    if reference is None:
+        response = await handle_incoming_message(user_id, text)
+    else:
+        response = await handle_incoming_message(user_id, text, reply_reference=reference)
     if not isinstance(response, dict) or "reply_text" not in response:
         raise RuntimeError("handle_incoming_message response must include reply_text")
     await _send_agent_response(message, user_id, response)
@@ -1161,7 +1177,15 @@ async def _send_agent_response(message: Message, user_id: int, response: dict) -
         await message.answer("Доступ зараз недоступний.")
         return
     reply_text = _sanitize_message_text(response.get("reply_text"))
-    await message.answer(reply_text)
+    sent_message = await message.answer(reply_text)
+    sent_chat_id = getattr(getattr(sent_message, "chat", None), "id", None)
+    sent_message_id = getattr(sent_message, "message_id", None)
+    confirmed_identity = (
+        isinstance(sent_message_id, int) and sent_message_id > 0
+        and isinstance(sent_chat_id, int)
+        and sent_chat_id == getattr(getattr(message, "chat", None), "id", None)
+    )
+
     def save_reply():
         with SessionLocal() as db:
             from app.access import AccessDenied, require_access
@@ -1169,7 +1193,11 @@ async def _send_agent_response(message: Message, user_id: int, response: dict) -
                 require_access(db, user_id)
             except AccessDenied:
                 return False
-            db.add(ChatHistory(user_id=user_id, role="assistant", text=reply_text))
+            db.add(ChatHistory(
+                user_id=user_id, role="assistant", text=reply_text,
+                telegram_chat_id=sent_chat_id if confirmed_identity else None,
+                telegram_message_id=sent_message_id if confirmed_identity else None,
+            ))
             db.commit()
         return True
 

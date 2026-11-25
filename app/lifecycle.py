@@ -471,6 +471,7 @@ def _lock_user(
     user_id: int,
     *,
     require_entitlement: bool = True,
+    validate_context=None,
 ) -> User:
     user = (
         db.query(User)
@@ -486,9 +487,11 @@ def _lock_user(
     if require_entitlement:
         from app.access import AccessDenied, require_access
         try:
-            require_access(db, user_id)
+            enrollment = require_access(db, user_id)
         except AccessDenied:
             raise LifecycleEntitlementError("user_not_entitled") from None
+        if validate_context is not None:
+            validate_context(db, enrollment)
     return user
 
 
@@ -855,11 +858,12 @@ def transition_current_plan(
     operation: str,
     source_operation_id: str,
     occurred_at: datetime | None = None,
+    validate_context=None,
 ) -> LifecycleResult:
     """Apply pause/resume and return one exact post-commit schedule proof."""
     if operation not in _PLAN_TRANSITIONS:
         raise LifecycleTransitionError(f"unsupported plan operation: {operation}")
-    user = _lock_user(db, user_id)
+    user = _lock_user(db, user_id, validate_context=validate_context)
     existing = find_lifecycle_operation(db, user_id, source_operation_id)
     if existing:
         duplicate = _duplicate_operation_result(
@@ -1615,6 +1619,7 @@ def change_delivery_time(
     slot: str,
     hhmm: str,
     source_operation_id: str,
+    validate_context=None,
 ) -> LifecycleResult:
     """Persist one time change and expose post-commit scheduler reconciliation."""
     from app.time_slots import TimeSlotError, canonicalize_hhmm
@@ -1627,7 +1632,7 @@ def change_delivery_time(
     except TimeSlotError as exc:
         raise LifecycleTransitionError(str(exc)) from exc
     operation = f"change_{normalized_slot.lower()}_time"
-    user = _lock_user(db, user_id)
+    user = _lock_user(db, user_id, validate_context=validate_context)
 
     def completion_effects(plan_id):
         from app.plan_completion.workflow import refresh_report_time

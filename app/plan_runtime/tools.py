@@ -19,8 +19,10 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
+    from app.db import DeploymentEnrollment
 
 AssistantAuthorization = Callable[["Session"], None]
+LockedAssistantContext = Callable[["Session", "DeploymentEnrollment"], None]
 
 
 logger = logging.getLogger(__name__)
@@ -589,7 +591,7 @@ def change_day_time(
     hhmm: str,
     *,
     source_operation_id: str,
-    authorize: AssistantAuthorization | None = None,
+    authorize: LockedAssistantContext | None = None,
 ) -> dict:
     """Change the DAY slot delivery time and reschedule pending/delivered steps.
 
@@ -603,8 +605,6 @@ def change_day_time(
     from app.lifecycle_reconciliation import reconcile_scheduler_effects  # lazy
 
     with SessionLocal() as db:
-        if authorize is not None:
-            authorize(db)
         try:
             result = change_delivery_time(
                 db,
@@ -612,6 +612,7 @@ def change_day_time(
                 slot="DAY",
                 hhmm=hhmm,
                 source_operation_id=source_operation_id,
+                validate_context=authorize,
             )
         except LifecycleTransitionError as exc:
             raise ValueError(str(exc)) from exc
@@ -681,7 +682,7 @@ def change_evening_time(
     hhmm: str,
     *,
     source_operation_id: str,
-    authorize: AssistantAuthorization | None = None,
+    authorize: LockedAssistantContext | None = None,
 ) -> dict:
     """Change the EVENING slot delivery time and reschedule pending/delivered steps.
 
@@ -695,8 +696,6 @@ def change_evening_time(
     from app.lifecycle_reconciliation import reconcile_scheduler_effects  # lazy
 
     with SessionLocal() as db:
-        if authorize is not None:
-            authorize(db)
         try:
             result = change_delivery_time(
                 db,
@@ -704,6 +703,7 @@ def change_evening_time(
                 slot="EVENING",
                 hhmm=hhmm,
                 source_operation_id=source_operation_id,
+                validate_context=authorize,
             )
         except LifecycleTransitionError as exc:
             raise ValueError(str(exc)) from exc
@@ -829,7 +829,7 @@ def cancel_plan(user_id: int, *, source_operation_id: str) -> dict:
     }
 
 
-def get_plan_status(user_id: int, *, authorize: AssistantAuthorization | None = None) -> dict:
+def get_plan_status(user_id: int, *, authorize: Callable[["Session"], bool] | None = None) -> dict:
     """Return the one derived current mode and current-plan summary."""
     from app.db import SessionLocal  # lazy
     from app.lifecycle import (  # lazy
@@ -840,17 +840,14 @@ def get_plan_status(user_id: int, *, authorize: AssistantAuthorization | None = 
     )
 
     with SessionLocal() as db:
-        if authorize is not None:
-            authorize(db)
+        delivery_enabled = authorize(db) if authorize is not None else None
         try:
             status = read_lifecycle_status(db, user_id)
         except (LifecycleInvariantError, LifecycleTransitionError) as exc:
             raise ValueError(str(exc)) from exc
 
         result = status.to_runtime_payload()
-        if authorize is not None:
-            from app.privacy import read_pinned_notice
-            _, delivery_enabled = read_pinned_notice(db, user_id)
+        if delivery_enabled is not None:
             result["delivery_enabled"] = delivery_enabled
         if status.plan_id is not None and status.steps_remaining == 0:
             from app.db import AIPlan
@@ -865,7 +862,7 @@ def get_plan_status(user_id: int, *, authorize: AssistantAuthorization | None = 
         return result
 
 
-def pause_plan(user_id: int, *, source_operation_id: str, authorize: AssistantAuthorization | None = None) -> dict:
+def pause_plan(user_id: int, *, source_operation_id: str, authorize: LockedAssistantContext | None = None) -> dict:
     """Pause an active plan.
 
     Delegates to the plan-centric aggregate operation.
@@ -875,14 +872,13 @@ def pause_plan(user_id: int, *, source_operation_id: str, authorize: AssistantAu
     from app.lifecycle_reconciliation import reconcile_scheduler_effects  # lazy
 
     with SessionLocal() as db:
-        if authorize is not None:
-            authorize(db)
         try:
             result = transition_current_plan(
                 db,
                 user_id=user_id,
                 operation="pause",
                 source_operation_id=source_operation_id,
+                validate_context=authorize,
             )
         except LifecycleTransitionError as exc:
             raise ValueError(str(exc)) from exc

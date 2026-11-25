@@ -1149,7 +1149,7 @@ def test_time_change_replay_reconciles_only_currently_schedulable_steps(monkeypa
                 return _ScheduledQuery()
             raise AssertionError(f"unexpected models: {models}")
 
-    monkeypatch.setattr(lifecycle, "_lock_user", lambda *_args: user)
+    monkeypatch.setattr(lifecycle, "_lock_user", lambda *_args, **_kwargs: user)
     monkeypatch.setattr(
         lifecycle,
         "find_lifecycle_operation",

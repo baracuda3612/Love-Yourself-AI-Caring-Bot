@@ -61,7 +61,16 @@ def chat(monkeypatch, coach_db):
         deployment, notice = pinned_notice(session, user_id, acknowledged=True)
         return (deployment.id, notice.id), deployment.delivery_enabled
     monkeypatch.setattr(privacy, 'read_pinned_notice', read_pinned_notice)
-    monkeypatch.setattr(access, 'require_access', Mock())
+    def require_access(_db, _user_id):
+        if not live.access:
+            raise access.AccessDenied()
+        return SimpleNamespace(deployment_id=12)
+
+    monkeypatch.setattr(access, 'require_access', require_access)
+    monkeypatch.setattr(
+        privacy, 'notice_for_enrollment',
+        lambda db, user_id, _enrollment, **kwargs: pinned_notice(db, user_id, **kwargs),
+    )
     monkeypatch.setattr(orchestrator, 'SessionLocal', lambda: nullcontext(db))
     monkeypatch.setattr(models, 'SessionLocal', lambda: nullcontext(db))
     monkeypatch.setattr(orchestrator, '_auto_complete_plan_if_needed', Mock(return_value=None))
@@ -156,7 +165,7 @@ async def test_live_authorization_rejects_after_model_request(chat, monkeypatch,
         return tool_response(tool_name, '{"hhmm":"15:30"}')
     provider(monkeypatch, answer)
     mutation = Mock(side_effect=AssertionError('stale action reached the lifecycle'))
-    monkeypatch.setattr(lifecycle, 'change_delivery_time', mutation)
+    monkeypatch.setattr(lifecycle, 'record_lifecycle_operation', mutation)
 
     assert (await orchestrator.handle_incoming_message(1, 'Перенеси денний час на 15:30'))['reply_text'] == expected
     mutation.assert_not_called()
@@ -188,7 +197,7 @@ async def test_finished_cycle_with_recovery_failure_exposes_only_read_tools(chat
         assert facts['cycle_ending'] is True
         assert facts['continuation_state'] == 'retry_wait'
         assert facts['schedule']['next_reminder_at'] is None
-        assert {tool['name'] for tool in request['tools']} == {'get_plan_status'}
+        assert {tool['name'] for tool in request['tools']} == {'get_plan_status'} | assistant_agent.HISTORY_TOOLS
         return tool_response('pause_plan', '{}')
 
     create = provider(monkeypatch, answer)
@@ -208,7 +217,7 @@ async def test_status_tool_reports_transition_after_last_exercise(chat, monkeypa
     monkeypatch.setattr(scheduler, 'flag_completion_recovery', Mock())
 
     async def answer(**request):
-        assert {tool['name'] for tool in request['tools']} == {'get_plan_status'}
+        assert {tool['name'] for tool in request['tools']} == {'get_plan_status'} | assistant_agent.HISTORY_TOOLS
         return tool_response('get_plan_status', '{}')
 
     provider(monkeypatch, answer)
@@ -411,6 +420,9 @@ async def test_model_receives_canonical_context_and_backend_executes_offered_too
         assert f'{local:%d.%m.%Y о %H:%M}' in menu
 
     async def answer(**request):
+        if request.get("tool_choice") == "none":
+            assert "tools" not in request
+            raise TimeoutError("second model pass is unavailable")
         system_facts = request['input'][2]['content']
         facts = json.loads(system_facts.split('\n', 1)[1])
         assert facts['plan_type'] == ('MEDIUM' if days == 14 else 'SHORT')
@@ -441,7 +453,7 @@ async def test_model_receives_canonical_context_and_backend_executes_offered_too
     call = provider(monkeypatch, answer)
     reply = await orchestrator.handle_incoming_message(1, 'Який у мене план?')
     assert str(days) in reply['reply_text']
-    call.assert_awaited_once()
+    assert call.await_count == 2
 
 
 @pytest.mark.parametrize('mode', ['switch', 'followup'])
