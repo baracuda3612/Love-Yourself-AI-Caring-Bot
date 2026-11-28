@@ -420,9 +420,6 @@ async def test_model_receives_canonical_context_and_backend_executes_offered_too
         assert f'{local:%d.%m.%Y о %H:%M}' in menu
 
     async def answer(**request):
-        if request.get("tool_choice") == "none":
-            assert "tools" not in request
-            raise TimeoutError("second model pass is unavailable")
         system_facts = request['input'][2]['content']
         facts = json.loads(system_facts.split('\n', 1)[1])
         assert facts['plan_type'] == ('MEDIUM' if days == 14 else 'SHORT')
@@ -453,7 +450,7 @@ async def test_model_receives_canonical_context_and_backend_executes_offered_too
     call = provider(monkeypatch, answer)
     reply = await orchestrator.handle_incoming_message(1, 'Який у мене план?')
     assert str(days) in reply['reply_text']
-    assert call.await_count == 2
+    call.assert_awaited_once()
 
 
 @pytest.mark.parametrize('mode', ['switch', 'followup'])

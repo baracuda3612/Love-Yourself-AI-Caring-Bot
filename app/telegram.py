@@ -4,7 +4,6 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Optional
 from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
@@ -140,10 +139,15 @@ def _ensure_user(db, tg_user) -> tuple[User, bool]:
     return user, False
 
 
-def _sanitize_message_text(text: Optional[str]) -> str:
-    if text and text.strip():
+_COACH_TELEGRAM_REPLY_LIMIT = 4000
+
+
+def _coach_reply_text(response: dict) -> str:
+    # Check all Coach replies at the Telegram boundary.
+    text = response.get("reply_text")
+    if isinstance(text, str) and 0 < len(text) <= _COACH_TELEGRAM_REPLY_LIMIT and text.strip():
         return text
-    return "..."
+    return "Не вдалося надіслати повну відповідь. Спробуй коротше сформулювати запит."
 
 
 @router.message(Command("start"))
@@ -1176,7 +1180,7 @@ async def _send_agent_response(message: Message, user_id: int, response: dict) -
     if await run_db(outbound_claim, user_id) is None:
         await message.answer("Доступ зараз недоступний.")
         return
-    reply_text = _sanitize_message_text(response.get("reply_text"))
+    reply_text = _coach_reply_text(response)
     sent_message = await message.answer(reply_text)
     sent_chat_id = getattr(getattr(sent_message, "chat", None), "id", None)
     sent_message_id = getattr(sent_message, "message_id", None)

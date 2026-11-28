@@ -2,11 +2,12 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app import orchestrator
+from app import orchestrator, telegram
+from app.coach_history import ReplyReference
 from test_wp_05_1_coach_context import chat, provider, tool_response
 from test_exercise_context_keyboard_cleanup import coach_db
 
@@ -15,50 +16,16 @@ def text_response(text):
     return SimpleNamespace(output_text=text, status="completed", output=[])
 
 
-@pytest.mark.parametrize("second_outcome", ["text", "timeout", "tool", "incomplete"])
-async def test_confirmed_receipt_and_tools_disabled(chat, monkeypatch, second_outcome):
-    engine_calls = []
-
-    def status(_user_id, _args):
-        engine_calls.append("status")
-        return {
-            "plan_active": True, "state": "ACTIVE", "current_day": 2,
-            "days_total": 7, "steps_completed": 1, "steps_total": 7,
-            "plan_id": 987, "diagnostic": "internal text",
-        }
-
-    async def reply(**request):
-        if "tools" in request:
-            assert request["parallel_tool_calls"] is False
-            return tool_response("get_plan_status", "{}")
-        assert request["tool_choice"] == "none"
-        assert request["store"] is False
-        receipt = json.loads(request["input"][-1]["content"])["backend_receipt"]
-        assert receipt == {
-            "tool": "get_plan_status", "status": "confirmed", "facts": {
-                "completed_action": "get_plan_status", "plan_active": True, "state": "ACTIVE",
-                "current_day": 2, "days_total": 7, "steps_completed": 1, "steps_total": 7,
-            },
-        }
-        if second_outcome == "timeout":
-            raise TimeoutError()
-        if second_outcome == "tool":
-            return tool_response("pause_plan", "{}")
-        if second_outcome == "incomplete":
-            result = text_response("I paused it")
-            result.status = "incomplete"
-            return result
-        return text_response("You're on day 2 of 7, with one exercise completed.")
-
+async def test_confirmed_status_replies_after_one_model_pass(chat, monkeypatch):
+    status = Mock(return_value={
+        "plan_active": True, "state": "ACTIVE", "current_day": 2, "days_total": 7,
+    })
     monkeypatch.setattr(orchestrator, "_build_tool_registry", lambda: {"get_plan_status": status})
-    model = provider(monkeypatch, reply)
-    output = await orchestrator.handle_incoming_message(1, "How far through my plan am I?")
-    assert model.await_count == 2
-    assert engine_calls == ["status"]
-    if second_outcome == "text":
-        assert output["reply_text"] == "You're on day 2 of 7, with one exercise completed."
-    else:
-        assert "День 2 з 7" in output["reply_text"]
+    model = provider(monkeypatch, lambda **_: tool_response("get_plan_status", "{}"))
+    result = await orchestrator.handle_incoming_message(1, "Який зараз день плану?")
+    assert "День 2 з 7" in result["reply_text"]
+    model.assert_awaited_once()
+    status.assert_called_once()
 
 
 async def test_multiple_calls_in_one_model_response_execute_nothing(chat, monkeypatch):
@@ -93,3 +60,48 @@ async def test_nonconfirmed_mutation_keeps_factual_copy(chat, monkeypatch, backe
     assert expected in result["reply_text"]
     model.assert_awaited_once()
     handler.assert_called_once()
+
+
+async def test_reply_stays_bound_to_exact_delivery_in_model_request(chat, monkeypatch):
+    reference = ReplyReference(100, 200)
+    selected = {"kind": "exercise", "delivery_ref": "123", "title": "Вчорашня вправа"}
+    payload = {
+        "current_mode": "ACTIVE", "runtime_plan_type": "SHORT", "access": (1, 2),
+        "message_text": "Цю я зробив із задоволенням.", "reply_context": selected,
+        "current_exercise_context": {"title": "Сьогоднішня вправа"},
+    }
+    monkeypatch.setattr(orchestrator, "build_user_context", AsyncMock(return_value=payload))
+    receipt = orchestrator._CoachReceipt("confirmed", "Фактична відповідь", {"example": 1})
+    monkeypatch.setattr(orchestrator, "_execute_assistant_tool", AsyncMock(return_value=receipt))
+
+    async def answer(**request):
+        assert not any("Сьогоднішня вправа" in item["content"] for item in request["input"])
+        assert json.loads(request["input"][-2]["content"])["verified_telegram_reply"] == selected
+        return tool_response("get_exercise_deliveries", "{}")
+
+    model = provider(monkeypatch, answer)
+    result = await orchestrator.handle_incoming_message(1, payload["message_text"], reply_reference=reference)
+    assert result["reply_text"] == "Фактична відповідь"
+    model.assert_awaited_once()
+
+
+async def test_model_budget_and_incomplete_text(chat, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "MAX_TOKENS", 32768)
+
+    async def response(**request):
+        assert request["max_output_tokens"] == 300
+        result = text_response("Цей початок не можна надсилати")
+        result.status = "incomplete"
+        return result
+
+    model = provider(monkeypatch, response)
+    reply = await orchestrator.handle_incoming_message(1, "Привіт")
+    assert reply["reply_text"] == "Не вдалося завершити відповідь. Спробуй ще раз."
+    model.assert_awaited_once()
+
+
+def test_telegram_replaces_overlong_coach_answer():
+    assert "повну відповідь" in telegram._coach_reply_text({"reply_text": "а" * 4001})
+    assert telegram._coach_reply_text({"reply_text": "а" * 4000}) == "а" * 4000

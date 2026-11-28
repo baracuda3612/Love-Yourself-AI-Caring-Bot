@@ -120,17 +120,22 @@ async def test_owned_days_feedback_instructions_and_previous_cycle(connect, monk
         ("get_previous_cycle_counts", {}),
     ]
     facts = []
+    format_history = orchestrator._history_fallback
+
+    def capture(result):
+        facts.append(result)
+        return format_history(result)
+
+    monkeypatch.setattr(orchestrator, "_history_fallback", capture)
     for name, args in requests:
         async def answer(**request):
-            if "tools" in request:
-                assert name in {tool["name"] for tool in request["tools"]}
-                return tool_response(name, json.dumps(args))
-            facts.append(json.loads(request["input"][-1]["content"])["backend_receipt"]["facts"])
-            return text_response("Receipt verified.")
+            assert name in {tool["name"] for tool in request["tools"]}
+            return tool_response(name, json.dumps(args))
 
         model = provider(monkeypatch, answer)
-        assert (await orchestrator.handle_incoming_message(user_id, "Show my exercise history."))["reply_text"] == "Receipt verified."
-        assert model.await_count == 2
+        reply = await orchestrator.handle_incoming_message(user_id, "Show my exercise history.")
+        assert reply["reply_text"] == format_history(facts[-1])
+        model.assert_awaited_once()
     day, feedback, instructions, foreign, by_date, counts = facts
     assert len(day["deliveries"]) == 2
     assert all(row["delivered_at"].startswith("2026-03-29") for row in day["deliveries"])

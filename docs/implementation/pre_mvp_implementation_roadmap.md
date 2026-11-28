@@ -1296,13 +1296,11 @@ original references.
 **Scope**
 
 * at most one allowlisted tool call per user turn; a factual answer may need
-  no tool call, and the second model pass applies only after an executed call;
-* strict structured backend result;
-* one second model pass with tools disabled;
-* reply grounded only in safe factual result;
-* deterministic fallback on malformed tool call, execution failure, or second
-  model failure;
-* user-language outcome tests and no recursive tool chain.
+  no tool call;
+* strict structured backend result, rendered directly by the backend for the MVP;
+* deterministic messages for malformed calls, execution failures, and incomplete
+  model replies;
+* no recursive tool chain.
 * add bounded, user-scoped PostgreSQL reads for confirmed exercise deliveries
   and outcomes by local day or limited period, canonical instructions for a
   selected exercise, exercise feedback by exercise and date or period, and
@@ -1321,7 +1319,12 @@ original references.
   Mark missing or unverified references as unavailable.
 
 Semantic search of old chat and automatic recovery of expired action intent
-remain in the backlog.
+remain in the backlog. Sequential multi-tool requests in one Coach turn are
+also deferred. Revisit them after the pilot shows repeat use and real requests
+that need multiple operations. Put Telegram voice message transcription in the
+high-priority post-MVP backlog. Revisit it once participants return and short
+voice messages are a demonstrated need. The first version should turn voice
+messages into Coach text input and return a text reply.
 
 **Primary audit coverage:** `COACH-09`, `RT-09`, `UX-11`.
 
@@ -1338,7 +1341,13 @@ remain in the backlog.
   `coach_persona`, `coach_message_id`, and `coach_quality`, telemetry labels,
   tooling, and references in active documentation. Verify release
   compatibility and preserve existing records and audit references.
-* privacy-safe token/model/latency/outcome/cost telemetry;
+* privacy-safe token, model, latency, outcome, and cost telemetry. Record one
+  outcome per Coach turn and the constituent provider-call outcomes. Distinguish
+  incomplete generation by provider reason, provider timeout or error,
+  rejected tool calls, backend action failure, and fallback replies. Keep
+  retries and call counts distinct from turn counts. Aggregate counts and
+  rates over time against total turns or calls as appropriate. Exclude message
+  content and tool arguments. WP-09.2 uses these operational signals for alerts;
 * founder-only view by user and period with AI assistant message count, model-call
   count, and estimated total cost. Show each message's total and constituent
   calls with model, uncached input, cache reads and writes where applicable,
@@ -1346,14 +1355,19 @@ remain in the backlog.
   Mark missing usage or cost as unknown. Exclude message content;
 * before beta, measure 20–30 synthetic AI assistant messages with the configured
   beta model and prompt. Cover short and long chat history, stable repeated
-  prefixes, changed tool sets, and turns with a second model call. Report
-  observed cache reads and writes, cost per call and per message, and the
-  total. Verify that the founder view reconciles to recorded provider usage;
+  prefixes, changed tool sets, and turns with and without a backend tool.
+  Report observed cache reads and writes where available, cost per call and
+  per message, and the total. Verify that the founder view reconciles to
+  recorded provider usage;
 * use the cost and latency rehearsal to compare the current model with the
   first candidate, Sol 6. Keep the model and its supported settings in
   configuration. Use the WP-05.4 regression suite for behavior comparison
   and WP-09.3 for the release decision and rollback procedure.
-* one in-flight AI assistant worker per user and bounded FIFO;
+* one in-flight AI assistant worker per user and bounded admission. Preserve
+  Telegram menu and exercise actions when Coach workers are full;
+* measure arrival to the model request, the validated tool decision when used,
+  backend work, and Telegram send acknowledgement. Measure device arrival
+  separately;
 * FD-17 flood limits, timeout, retry, global cost circuit breaker, and neutral
   refusal;
 * no visible user quota;

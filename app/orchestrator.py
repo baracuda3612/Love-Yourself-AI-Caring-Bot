@@ -33,7 +33,6 @@ from app.workers.assistant_agent import (
     assistant_agent,
     assistant_tools,
     validated_tool_arguments,
-    voice_tool_result,
 )
 from app.onboarding import FALLBACK as SETUP_FALLBACK
 from app.telemetry import log_user_event
@@ -487,7 +486,7 @@ _TOOL_REPLY_TEMPLATES: Dict[str, str] = {
     "change_evening_time":  "✅ Вечірній час змінено.",
     "get_plan_status":      None,   # returns dynamic data — formatted below
     "pause_plan":           "⏸ План поставлено на паузу. Завдання не надходитимуть до відновлення.",
-    "resume_plan":          "▶️ План відновлено. Майбутній розклад потребує узгодження.",
+    "resume_plan":          "▶️ План відновлено. Вправи знову надходитимуть за розкладом.",
     "switch_plan_format":   "✅ Формат змінено, новий розклад узгоджено.",
     "retry_switch_plan_format": "✅ Зміну формату перевірено, розклад узгоджено.",
 }
@@ -1144,6 +1143,10 @@ async def _run_plan_tool(
         if result.get("jobs_reconciled") == "deferred":
             return _confirmed_plan_receipt("✅ Час збережено для майбутнього розкладу. "
                 "Розклад призупиненого плану зараз не змінено.", result, completed_action=tool_name)
+        slot = "day_time" if tool_name == "change_day_time" else "evening_time"
+        if result.get(slot):
+            label = "Денний" if slot == "day_time" else "Вечірній"
+            return _confirmed_plan_receipt(f"✅ {label} час змінено на {result[slot]}.", result, completed_action=tool_name)
 
     if tool_name in {"switch_plan_format", "retry_switch_plan_format"}:
         return _confirmed_plan_receipt(_switch_success_reply(result), result, completed_action=tool_name)
@@ -1263,12 +1266,6 @@ async def handle_incoming_message(
         except Exception as exc:
             logger.warning("coach_tool_outcome_unavailable type=%s", type(exc).__name__)
             return _finalize_reply(_UNKNOWN_TOOL_OUTCOME)
-        if receipt.status == "confirmed":
-            voiced = await voice_tool_result(message_text, {
-                "tool": raw_tool_call["name"], "status": receipt.status, "facts": receipt.facts,
-            })
-            if voiced:
-                return _finalize_reply(voiced)
         return _finalize_reply(receipt.fallback)
 
     return _finalize_reply(reply_text or _ASSISTANT_UNAVAILABLE)
