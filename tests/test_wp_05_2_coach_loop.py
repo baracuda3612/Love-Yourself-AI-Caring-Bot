@@ -28,6 +28,14 @@ async def test_confirmed_status_replies_after_one_model_pass(chat, monkeypatch):
     status.assert_called_once()
 
 
+async def test_resume_confirmation_only_promises_the_confirmed_plan_state(monkeypatch):
+    resume = Mock(return_value={"status": "ok", "jobs_reconciled": True})
+    monkeypatch.setattr(orchestrator, "_build_tool_registry", lambda: {"resume_plan": resume})
+    reply = await orchestrator._execute_plan_tool(1, {"name": "resume_plan", "call_id": "resume-test"})
+    assert reply == "▶️ План відновлено."
+    resume.assert_called_once()
+
+
 async def test_multiple_calls_in_one_model_response_execute_nothing(chat, monkeypatch):
     result = tool_response("pause_plan", "{}")
     result.output.extend(tool_response("change_day_time", '{"hhmm":"16:00"}').output)

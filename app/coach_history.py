@@ -1,6 +1,7 @@
 """Bounded, read-only Coach history. Ownership always comes from ingress."""
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, exists, func, or_, select
@@ -16,6 +17,19 @@ from app.exercise_presentation import step_presentation
 MAX_HISTORY_DAYS = 31
 MAX_DELIVERIES = 60
 MAX_REPLY_TEXT = 2000
+
+
+class _SummaryText(HTMLParser):
+    """Project only displayed text from a server-rendered Telegram summary."""
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
 HISTORY_TOOLS = frozenset({
     "get_exercise_deliveries", "get_exercise_instructions",
     "get_exercise_feedback", "get_previous_cycle_counts",
@@ -225,5 +239,10 @@ def read_reply(db, user, reference: ReplyReference):
     if summary is not None:
         text = summary.release_payload if summary.release_message_id == message_id else summary.payload
         if text:
-            return {"kind": "completion_summary", "text": text[:MAX_REPLY_TEXT]}
+            # Telegram summary links can carry report grants in HTML attributes.
+            visible = _SummaryText()
+            visible.feed(text)
+            visible.close()
+            if plain_text := "".join(visible.parts).strip()[:MAX_REPLY_TEXT]:
+                return {"kind": "completion_summary", "text": plain_text}
     return unavailable

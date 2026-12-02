@@ -261,9 +261,12 @@ async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch)
         summary = session.get(db.PlanCompletion, plan.id)
         summary.chat_id = user.tg_id
         summary.message_id = 301
-        summary.payload = "Previous cycle summary"
+        summary.payload = 'Previous cycle summary\n<a href="https://example.test/report/synthetic-grant">Report</a>'
         summary.sent_at = now
         summary.state = "sent"
+        summary.release_message_id = 304
+        summary.release_payload = 'Released summary\n<a href="https://example.test/report/other-grant">Report</a>'
+        summary.released_at = now
         session.add(db.ChatHistory(
             user_id=user.id, role="user", text="expired message", telegram_chat_id=user.tg_id,
             telegram_message_id=302, created_at=now - timedelta(days=91), expires_at=now - timedelta(days=1),
@@ -278,6 +281,7 @@ async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch)
     seen = []
 
     async def answer(**request):
+        assert "example.test" not in json.dumps(request["input"])
         for item in request["input"]:
             if item["role"] == "user" and item["content"].startswith('{"verified_telegram_reply"'):
                 seen.append(json.loads(item["content"])["verified_telegram_reply"])
@@ -286,19 +290,20 @@ async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch)
     model = provider(monkeypatch, answer)
     await telegram.on_text(telegram_message(chat_id, 400, "Original user message"))
     for incoming_id, (target_chat, target_id) in enumerate([
-        (chat_id, 400), (chat_id, 1400), (chat_id, 300), (chat_id, 301),
+        (chat_id, 400), (chat_id, 1400), (chat_id, 300), (chat_id, 301), (chat_id, 304),
         (chat_id, 302), (chat_id, 303), (chat_id + 1, 300),
     ], 401):
         await telegram.on_text(telegram_message(
             chat_id, incoming_id, "Що означає це повідомлення?",
             reply=telegram_message(target_chat, target_id, "Unverified in-update text"),
         ))
-    assert model.await_count == 8
+    assert model.await_count == 9
     assert seen[0] == {"kind": "user", "text": "Original user message"}
     assert seen[1] == {"kind": "assistant", "text": "Stored Coach answer"}
     assert seen[2]["kind"] == "exercise" and seen[2]["steps"]
-    assert seen[3] == {"kind": "completion_summary", "text": "Previous cycle summary"}
-    assert seen[4:] == [{"kind": "unavailable"}] * 3
+    assert seen[3] == {"kind": "completion_summary", "text": "Previous cycle summary\nReport"}
+    assert seen[4] == {"kind": "completion_summary", "text": "Released summary\nReport"}
+    assert seen[5:] == [{"kind": "unavailable"}] * 3
 
 
 async def test_coach_provider_outage_leaves_independent_successor(connect, monkeypatch):

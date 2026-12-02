@@ -488,7 +488,7 @@ _TOOL_REPLY_TEMPLATES: Dict[str, str] = {
     "change_evening_time":  "✅ Вечірній час змінено.",
     "get_plan_status":      None,   # returns dynamic data — formatted below
     "pause_plan":           "⏸ План поставлено на паузу. Завдання не надходитимуть до відновлення.",
-    "resume_plan":          "▶️ План відновлено. Вправи знову надходитимуть за розкладом.",
+    "resume_plan":          "▶️ План відновлено.",
     "switch_plan_format":   "✅ Формат змінено, новий розклад узгоджено.",
     "retry_switch_plan_format": "✅ Зміну формату перевірено, розклад узгоджено.",
 }
