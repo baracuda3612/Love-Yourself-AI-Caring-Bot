@@ -13,7 +13,7 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.dialects.postgresql import insert
 
-from app.coach_history import ReplyReference
+from app.coach_history import ImageReference, ReplyReference, read_image_reference
 from app.coach_images import IMAGE_MIME_TYPES, load_coach_image
 
 from app.config import settings
@@ -890,11 +890,13 @@ async def _reconcile_menu_schedule(result):
     return hint
 
 
-def _record_coach_message(db, user_id, message, text):
-    if text:
+def _record_coach_message(db, user_id, message, text, *, image_file_id=None, image_origin_id=None):
+    if text or image_file_id:
         db.execute(insert(ChatHistory).values(
             user_id=user_id, role="user", text=text,
             telegram_chat_id=message.chat.id, telegram_message_id=message.message_id,
+            telegram_image_file_id=image_file_id,
+            telegram_image_origin_id=image_origin_id,
         ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message"))
     log_user_event(
         db,
@@ -906,7 +908,16 @@ def _record_coach_message(db, user_id, message, text):
     )
 
 
-def _commit_text_ingress(message, text, *, photo=False):
+def _telegram_reply_reference(message) -> ReplyReference | None:
+    reply = getattr(message, "reply_to_message", None)
+    if isinstance(reply, Message) and reply.chat.id == message.chat.id:
+        return ReplyReference(reply.chat.id, reply.message_id)
+    if reply is not None or getattr(message, "external_reply", None) is not None:
+        return ReplyReference(None, None)
+    return None
+
+
+def _commit_text_ingress(message, text, *, image_file_id=None):
     from app.privacy import pinned_notice, NoticeRequired
     from app.plan_drafts.plan_builder_v5 import NoCandidatesError
     from app.plan_finalization import FinalizationError
@@ -917,14 +928,15 @@ def _commit_text_ingress(message, text, *, photo=False):
         try:
             _, notice = pinned_notice(db, user_id, acknowledged=True)
         except NoticeRequired:
-            return user_id, None, None, True
-        if photo:
+            return user_id, None, None, True, None
+        if image_file_id:
             # A caption belongs to the Coach turn, never to an open menu field.
             if derive_current_mode(db, user_id) is not CurrentMode.ONBOARDING:
-                _record_coach_message(db, user_id, message, text)
+                _record_coach_message(db, user_id, message, text, image_file_id=image_file_id)
                 db.commit()
-            return user_id, None, None, False
+            return user_id, None, None, False, ImageReference(message.message_id, image_file_id)
         screen = None
+        image = None
         setup_row = user.onboarding_progress
         setup_duplicate = setup_row is not None and message.message_id <= setup_row.last_text_message_id
         try:
@@ -944,9 +956,11 @@ def _commit_text_ingress(message, text, *, photo=False):
                 screen = onboarding.handle_text(user, progress, text)
                 progress.last_text_message_id = message.message_id
             else:
-                _record_coach_message(db, user_id, message, text)
+                if message.chat.type == "private" and message.chat.id == user.tg_id:
+                    image = read_image_reference(db, user, message.message_id, _telegram_reply_reference(message))
+                _record_coach_message(db, user_id, message, text, image_origin_id=image.message_id if image else None)
         db.commit()
-        return user_id, submitted, screen, False
+        return user_id, submitted, screen, False, image
 
 
 @router.message(F.text)
@@ -968,9 +982,11 @@ async def on_text(message: Message, release_ingress=None):
     ):
         return
     text = (message.caption if attachment is not None else message.text) or ""
-    ingress_kwargs = {"photo": True} if attachment is not None else {}
+    ingress_kwargs = {"image_file_id": attachment.file_id} if attachment is not None else {}
     try:
-        user_id, submitted, screen, notice_required = await run_db(_commit_text_ingress, message, text, **ingress_kwargs)
+        user_id, submitted, screen, notice_required, image = await run_db(
+            _commit_text_ingress, message, text, **ingress_kwargs,
+        )
     except AccessDenied:
         await message.answer("Доступ зараз недоступний.")
         return
@@ -997,31 +1013,27 @@ async def on_text(message: Message, release_ingress=None):
         await _send_setup_screen(message, user_id, screen)
         return
 
-    reply = getattr(message, "reply_to_message", None)
-    if isinstance(reply, Message) and reply.chat.id == message.chat.id:
-        reference = ReplyReference(reply.chat.id, reply.message_id)
-    elif reply is not None or getattr(message, "external_reply", None) is not None:
-        reference = ReplyReference(None, None)
-    else:
-        reference = None
+    reference = _telegram_reply_reference(message)
     coach_kwargs = {}
     if reference is not None:
         coach_kwargs["reply_reference"] = reference
-    if attachment is None:
+    if image is None:
         response = await handle_incoming_message(user_id, text, **coach_kwargs)
     else:
         if _coach_photo_slots.locked():
             await message.answer("Зараз Coach обробляє багато фото. Спробуй ще раз за кілька секунд.")
             return
-        coach_kwargs["load_image"] = partial(load_coach_image, message.bot, attachment)
+        coach_kwargs["load_image"] = partial(
+            load_coach_image, message.bot, image.file_id, file_size=attachment.file_size if attachment else None,
+        )
         async with _coach_photo_slots:
             response = await handle_incoming_message(user_id, text, **coach_kwargs)
     if not isinstance(response, dict) or "reply_text" not in response:
         raise RuntimeError("handle_incoming_message response must include reply_text")
-    if attachment is None:
+    if image is None:
         await _send_agent_response(message, user_id, response)
     else:
-        await _send_agent_response(message, user_id, response, plain_text=True)
+        await _send_agent_response(message, user_id, response, plain_text=True, image_origin_id=image.message_id)
 
 async def _send_setup_screen(message, user_id, screen):
     from app.access import outbound_claim
@@ -1228,7 +1240,9 @@ async def handle_task_feedback(callback_query: CallbackQuery):
     await _project_step_status(step_id)
 
 
-async def _send_agent_response(message: Message, user_id: int, response: dict, *, plain_text=False) -> None:
+async def _send_agent_response(
+    message: Message, user_id: int, response: dict, *, plain_text=False, image_origin_id=None,
+) -> None:
     from app.access import outbound_claim
 
     def save_reply(reply_text, sent_message):
@@ -1249,6 +1263,7 @@ async def _send_agent_response(message: Message, user_id: int, response: dict, *
                 user_id=user_id, role="assistant", text=reply_text,
                 telegram_chat_id=sent_chat_id if confirmed_identity else None,
                 telegram_message_id=sent_message_id if confirmed_identity else None,
+                telegram_image_origin_id=image_origin_id if confirmed_identity else None,
             ))
             db.commit()
         return True

@@ -244,8 +244,64 @@ async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, f
     with connect() as session:
         entries = session.query(db.ChatHistory).filter_by(user_id=user_id).order_by(db.ChatHistory.id).all()
         assert [(entry.role, entry.text) for entry in entries] == (
-            ([('user', caption)] if caption else []) + [('assistant', 'На скриншоті є <текст>.')]
+            [('user', caption or ''), ('assistant', 'На скриншоті є <текст>.')]
         )
+        assert entries[0].telegram_image_file_id == "test-image"
+        assert entries[1].telegram_image_origin_id == 400
+
+
+async def test_photo_followups_and_exact_replies_select_original_attachment(connect, monkeypatch):
+    with connect() as session:
+        user, _ = source_plan(session)
+        acknowledge(session, user)
+        chat_id, user_id = user.tg_id, user.id
+        session.commit()
+
+    get_file = AsyncMock(side_effect=lambda file_id: File(
+        file_id=file_id, file_unique_id=file_id, file_size=12, file_path=file_id,
+    ))
+
+    async def download(path, *, destination):
+        destination.write(b"\x89PNG\r\n\x1a\n" + path.encode())
+
+    async def send(message, text, **_):
+        return telegram_message(chat_id, message.message_id + 1, text)
+
+    monkeypatch.setattr(Bot, "get_file", get_file)
+    monkeypatch.setattr(Bot, "download_file", AsyncMock(side_effect=download))
+    monkeypatch.setattr(Message, "answer", send)
+    model = provider(monkeypatch, lambda **_: text_response("Coach reply"))
+
+    async def ingest(message_id, *, file_id=None, reply=None):
+        message = telegram_message(chat_id, message_id, "Що це?", reply=reply).model_dump(by_alias=True)
+        if file_id:
+            message.pop("text")
+            message["photo"] = [{"file_id": file_id, "file_unique_id": file_id, "width": 10, "height": 10}]
+        await telegram.dp.feed_update(telegram.bot, Update.model_validate({
+            "update_id": message_id, "message": message,
+        }, context={"bot": telegram.bot}))
+
+    await ingest(100, file_id="first")
+    await ingest(102)
+    await ingest(104, file_id="second")
+    await ingest(106, reply=telegram_message(chat_id, 100, "First photo"))
+    await ingest(108)
+    await ingest(110, reply=telegram_message(chat_id, 101, "First answer"))
+    await ingest(112, reply=telegram_message(chat_id + 1, 100, "Other chat"))
+    with connect() as session:
+        first = session.query(db.ChatHistory).filter_by(user_id=user_id, telegram_message_id=100).one()
+        first.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+    await ingest(114, reply=telegram_message(chat_id, 101, "Expired photo reference"))
+
+    selected = ["first", "first", "second", "first", "first", "first"]
+    assert [call.args[0] for call in get_file.await_args_list] == selected
+    inputs = [call.kwargs["input"] for call in model.await_args_list]
+    assert len(inputs) == 8
+    for request, file_id in zip(inputs[:6], selected):
+        expected = b64encode(b"\x89PNG\r\n\x1a\n" + file_id.encode()).decode()
+        assert request[-1]["content"][-1]["image_url"] == "data:image/png;base64," + expected
+    assert all(isinstance(request[-1]["content"], str) for request in inputs[6:])
 
 
 async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch):

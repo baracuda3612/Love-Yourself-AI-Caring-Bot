@@ -26,11 +26,11 @@ class _ImageBuffer(BytesIO):
         return super().write(chunk)
 
 
-async def load_coach_image(bot, attachment) -> str:
-    _check_size(attachment.file_size)
+async def load_coach_image(bot, file_id: str, *, file_size: int | None = None) -> str:
+    _check_size(file_size)
     try:
         async with asyncio.timeout(10):
-            file = await bot.get_file(attachment.file_id)
+            file = await bot.get_file(file_id)
             _check_size(file.file_size)
             if not file.file_path:
                 raise OSError("Telegram returned no file path")

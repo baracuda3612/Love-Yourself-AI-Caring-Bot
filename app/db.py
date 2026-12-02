@@ -56,7 +56,7 @@ ReceiptSessionLocal = sessionmaker(bind=receipt_engine, autoflush=False, expire_
 Base = declarative_base()
 logger = logging.getLogger(__name__)
 
-EXPECTED_ALEMBIC_REVISION = "20261125_coach_history"
+EXPECTED_ALEMBIC_REVISION = "20261202_coach_media"
 
 
 class SchemaVersionError(RuntimeError):
@@ -209,6 +209,8 @@ class ChatHistory(Base):
     user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     telegram_chat_id = Column(BigInteger, nullable=True)
     telegram_message_id = Column(BigInteger, nullable=True)
+    telegram_image_file_id = Column(Text, nullable=True)
+    telegram_image_origin_id = Column(BigInteger, nullable=True)
     role = Column(Text, nullable=False)
     text = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
