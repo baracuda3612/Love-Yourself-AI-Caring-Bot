@@ -359,7 +359,12 @@ def derive_current_mode(db: Session, user_id: int) -> CurrentMode:
 
 def read_lifecycle_status(db: Session, user_id: int) -> LifecycleStatus:
     """Re-read the persisted aggregate and derive truthful delivery facts."""
-    user = _lock_user(db, user_id)
+    _lock_user(db, user_id)
+    return project_lifecycle_status(db, user_id)
+
+
+def project_lifecycle_status(db: Session, user_id: int) -> LifecycleStatus:
+    """Project status for a user already authorized in this database session."""
     plan = get_current_plan(db, user_id, lock=True)
     progress = (
         db.query(OnboardingProgress)
@@ -487,7 +492,7 @@ def _lock_user(
     if require_entitlement:
         from app.access import AccessDenied, require_access
         try:
-            enrollment = require_access(db, user_id)
+            enrollment = require_access(db, user_id, locked_user=user)
         except AccessDenied:
             raise LifecycleEntitlementError("user_not_entitled") from None
         if validate_context is not None:

@@ -96,14 +96,6 @@ async def test_evening_cascade_generation_failure_says_old_plan_unchanged(monkey
     assert memory.pending == "collect_evening_time_for_switch:switch-failed"
 
 
-@pytest.fixture(autouse=True)
-def disable_auto_complete(monkeypatch):
-    async def _noop(_user_id):
-        return None
-
-    monkeypatch.setattr(orchestrator, "_auto_complete_plan_if_needed_for_user_id", _noop)
-
-
 # NOTE: coach integration tests deferred to T5.8
 # (coach prompt + tool registration not yet implemented)
 

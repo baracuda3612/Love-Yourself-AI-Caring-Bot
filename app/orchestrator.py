@@ -51,7 +51,7 @@ from app.lifecycle import (
     derive_current_mode_from_facts,
     has_pending_medium_intent,
     is_completion_ready,
-    read_lifecycle_status,
+    project_lifecycle_status,
     get_current_plan as get_authoritative_current_plan,
     require_lifecycle_entitlement,
 )
@@ -143,36 +143,6 @@ def _auto_complete_plan_if_needed(
 async def send_plan_completion_message(user_id: int, plan_id: int) -> CompletionDeliveryResult:
     from app.plan_completion.workflow import deliver_report
     return await deliver_report(user_id, plan_id)
-
-
-def _trigger_plan_completion(user_id: int, plan_id: int) -> None:
-    """Explicit post-commit entry; scheduler recovery uses the same source identity."""
-    from app.scheduler import request_plan_completion
-    request_plan_completion(user_id, plan_id)
-
-
-async def _auto_complete_plan_if_needed_for_user_id(user_id: int) -> None:
-    from app.plan_completion.continuation import prepare_automatic_continuation
-
-    try:
-        completion = await asyncio.to_thread(
-            prepare_automatic_continuation, SessionLocal, user_id, _auto_complete_plan_if_needed,
-        )
-    except LifecycleEntitlementError:
-        raise
-    except Exception:
-        logger.exception("Completion preparation pending user=%s", user_id)
-        from app.scheduler import flag_completion_recovery
-        recovery = flag_completion_recovery
-    else:
-        if completion is None:
-            return
-        from app.scheduler import enable_completion_recovery
-        recovery = enable_completion_recovery
-    try:
-        await asyncio.to_thread(recovery)
-    except Exception:
-        logger.exception("Completion recovery wake failed user=%s", user_id)
 
 
 async def get_stm_history(user_id: int) -> List[Dict[str, str]]:
@@ -307,19 +277,46 @@ def _assistant_access(db: Session, user_id: int) -> tuple[tuple[int, int], bool]
     return read_pinned_notice(db, user_id)
 
 
-async def build_user_context(user_id: int, message_text: str, *, reply_reference: ReplyReference | None = None) -> Dict[str, Any]:
+@dataclass(frozen=True)
+class CoachIngressAccess:
+    """Access and notice validated for this user in the current incoming turn."""
+
+    user_id: int
+    deployment_id: int
+    notice_id: int
+    delivery_enabled: bool
+
+
+async def build_user_context(
+    user_id: int,
+    message_text: str,
+    *,
+    reply_reference: ReplyReference | None = None,
+    ingress_access: CoachIngressAccess | None = None,
+) -> Dict[str, Any]:
     stm_history = await get_stm_history(user_id)
     pending_hint = await session_memory.get_pending_action(user_id)
-    args = (user_id, message_text, stm_history, pending_hint)
-    if reply_reference is not None:
-        return await run_db(_build_user_context_db, *args, reply_reference)
-    return await run_db(_build_user_context_db, *args)
+    return await run_db(
+        _build_user_context_db, user_id, message_text, stm_history, pending_hint, reply_reference,
+        ingress_access=ingress_access,
+    )
 
 
-def _build_user_context_db(user_id, message_text, stm_history, pending_hint, reply_reference=None) -> Dict[str, Any]:
+def _build_user_context_db(
+    user_id, message_text, stm_history, pending_hint, reply_reference=None, *,
+    ingress_access: CoachIngressAccess | None = None,
+) -> Dict[str, Any]:
     with SessionLocal() as db:
-        access, delivery_enabled = _assistant_access(db, user_id)
+        if ingress_access is None:
+            access, delivery_enabled = _assistant_access(db, user_id)
+        else:
+            if ingress_access.user_id != user_id:
+                raise AccessDenied()
+            access = (ingress_access.deployment_id, ingress_access.notice_id)
+            delivery_enabled = ingress_access.delivery_enabled
         user = db.get(User, user_id)
+        if user is None or not user.is_active:
+            raise AccessDenied()
         facts = _assistant_plan_facts(db, user)
         pending = _pending_medium_action(
             db, user_id, facts, pending_hint,
@@ -350,7 +347,7 @@ def _build_user_context_db(user_id, message_text, stm_history, pending_hint, rep
         if facts["current_plan_id"] is not None and facts["plan_type"] is not None:
             from app.exercise_presentation import current_exercise_context
 
-            status = read_lifecycle_status(db, user_id).to_runtime_payload()
+            status = project_lifecycle_status(db, user_id).to_runtime_payload()
             reminder_state, next_reminder = read_next_reminder(
                 db, facts["current_plan_id"],
                 paused=status["current_mode"] == CurrentMode.ACTIVE_PAUSED.value,
@@ -1174,11 +1171,11 @@ async def handle_incoming_message(
     *,
     reply_reference: ReplyReference | None = None,
     load_image: Callable[[], Awaitable[str]] | None = None,
+    ingress_access: CoachIngressAccess | None = None,
 ) -> Dict[str, Any]:
     """
     Main orchestrator:
     - appends message to session memory
-    - auto-completes plan if needed
     - builds user context from one derived current mode
     - fences unfinished setup before conversation memory and the AI assistant
     - else → calls assistant_agent directly
@@ -1190,41 +1187,45 @@ async def handle_incoming_message(
         return {"reply_text": text}
 
     from app.privacy import NoticeRequired, pinned_notice
-    try:
-        def check_access_and_setup():
+
+    if ingress_access is None:
+        def authorize_standalone_turn():
             with SessionLocal() as db:
-                pinned_notice(db, user_id, acknowledged=True)
+                deployment, notice = pinned_notice(db, user_id, acknowledged=True)
                 from app.privacy_notice_cache import commit_read_check
                 is_setup = derive_current_mode(db, user_id) is CurrentMode.ONBOARDING
+                access = CoachIngressAccess(user_id, deployment.id, notice.id, deployment.delivery_enabled)
                 commit_read_check(db)
-                return is_setup
+                return access, is_setup
 
-        if await run_db(check_access_and_setup):
+        try:
+            ingress_access, is_setup = await run_db(authorize_standalone_turn)
+        except NoticeRequired:
+            return _finalize_reply(_NOTICE_REQUIRED_REPLY)
+        except AccessDenied:
+            return _finalize_reply(_ACCESS_DENIED_REPLY)
+        except DBBusyError:
+            return _finalize_reply("Зараз багато запитів. Спробуй ще раз за кілька секунд.")
+        if is_setup:
             return _finalize_reply(SETUP_FALLBACK)
-    except NoticeRequired:
-        return _finalize_reply(_NOTICE_REQUIRED_REPLY)
-    except AccessDenied:
+    if ingress_access.user_id != user_id:
         return _finalize_reply(_ACCESS_DENIED_REPLY)
-    except DBBusyError:
-        return _finalize_reply("Зараз багато запитів. Спробуй ще раз за кілька секунд.")
-    try:
-        await _auto_complete_plan_if_needed_for_user_id(user_id)
-    except (AccessDenied, LifecycleEntitlementError):
-        return _finalize_reply(_ACCESS_DENIED_REPLY)
+
     image_data_url = None
-    if load_image is None:
-        await session_memory.append_message(user_id, "user", message_text)
-    else:
+    if load_image is not None:
         try:
             image_data_url = await load_image()
         except CoachImageError as exc:
             return _finalize_reply(str(exc))
+    if load_image is None or (image_data_url is not None and message_text):
+        await session_memory.append_message(user_id, "user", message_text)
 
+    # Only photo turns cross a fresh access boundary after downloading media.
     try:
-        if reply_reference is None:
-            context_payload = await build_user_context(user_id, message_text)
-        else:
-            context_payload = await build_user_context(user_id, message_text, reply_reference=reply_reference)
+        context_payload = await build_user_context(
+            user_id, message_text, reply_reference=reply_reference,
+            ingress_access=ingress_access if load_image is None else None,
+        )
     except NoticeRequired:
         return _finalize_reply(_NOTICE_REQUIRED_REPLY)
     except (AccessDenied, LifecycleEntitlementError):
@@ -1236,11 +1237,7 @@ async def handle_incoming_message(
 
     # Photo analysis does not authorize account or plan operations.
     offered_tools = assistant_tools(context_payload) if load_image is None else []
-    image_kwargs = {}
-    if image_data_url is not None:
-        if message_text:
-            await session_memory.append_message(user_id, "user", message_text)
-        image_kwargs["image_data_url"] = image_data_url
+    image_kwargs = {"image_data_url": image_data_url} if image_data_url is not None else {}
     try:
         worker_result = await assistant_agent(context_payload, available_tools=offered_tools, **image_kwargs)
     except Exception as exc:

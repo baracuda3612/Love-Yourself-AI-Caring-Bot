@@ -61,7 +61,7 @@ def chat(monkeypatch, coach_db):
         deployment, notice = pinned_notice(session, user_id, acknowledged=True)
         return (deployment.id, notice.id), deployment.delivery_enabled
     monkeypatch.setattr(privacy, 'read_pinned_notice', read_pinned_notice)
-    def require_access(_db, _user_id):
+    def require_access(_db, _user_id, **_kwargs):
         if not live.access:
             raise access.AccessDenied()
         return SimpleNamespace(deployment_id=12)
@@ -73,7 +73,6 @@ def chat(monkeypatch, coach_db):
     )
     monkeypatch.setattr(orchestrator, 'SessionLocal', lambda: nullcontext(db))
     monkeypatch.setattr(models, 'SessionLocal', lambda: nullcontext(db))
-    monkeypatch.setattr(orchestrator, '_auto_complete_plan_if_needed', Mock(return_value=None))
     monkeypatch.setattr(orchestrator, 'get_stm_history', AsyncMock(return_value=[]))
     monkeypatch.setattr(orchestrator, 'session_memory', SimpleNamespace(
         append_message=AsyncMock(), get_pending_action=AsyncMock(side_effect=lambda _id: live.pending),
@@ -182,15 +181,17 @@ def finish_current_exercises(db):
 
 @pytest.mark.parametrize('plan_status', ['active', 'paused'])
 async def test_finished_cycle_with_recovery_failure_exposes_only_read_tools(chat, monkeypatch, plan_status):
-    from app import scheduler
-
     db, _ = chat
     finish_current_exercises(db)
     db.get(models.AIPlan, 1).status = plan_status
     db.commit()
-    monkeypatch.setattr(orchestrator, '_auto_complete_plan_if_needed', Mock(side_effect=RuntimeError('builder failure')))
-    wake = Mock(side_effect=RuntimeError('job store unavailable'))
-    monkeypatch.setattr(scheduler, 'flag_completion_recovery', wake)
+    now = datetime.now(timezone.utc)
+    attempt = models.PlanContinuationAttempt(
+        source_plan_id=1, attempt=1, started_at=now, retry_at=now + timedelta(minutes=5),
+        state='retry_wait', failure_code='preparation_failed',
+    )
+    db.add(attempt)
+    db.commit()
 
     async def answer(**request):
         facts = json.loads(request['input'][2]['content'].split('\n', 1)[1])
@@ -205,16 +206,12 @@ async def test_finished_cycle_with_recovery_failure_exposes_only_read_tools(chat
     assert result['reply_text'] == orchestrator._INVALID_ASSISTANT_ACTION_REPLY
     assert db.get(models.AIPlan, 1).status == plan_status
     create.assert_awaited_once()
-    wake.assert_called_once()
+    assert attempt.attempt == 1
 
 
 async def test_status_tool_reports_transition_after_last_exercise(chat, monkeypatch):
-    from app import scheduler
-
     db, _ = chat
     finish_current_exercises(db)
-    monkeypatch.setattr(orchestrator, '_auto_complete_plan_if_needed', Mock(side_effect=RuntimeError('builder failure')))
-    monkeypatch.setattr(scheduler, 'flag_completion_recovery', Mock())
 
     async def answer(**request):
         assert {tool['name'] for tool in request['tools']} == {'get_plan_status'} | assistant_agent.HISTORY_TOOLS
@@ -222,10 +219,11 @@ async def test_status_tool_reports_transition_after_last_exercise(chat, monkeypa
 
     provider(monkeypatch, answer)
     reply = await orchestrator.handle_incoming_message(1, 'Який зараз стан мого плану?')
-    assert 'система повторить її автоматично' in reply['reply_text']
+    assert 'Вправи цього циклу завершено' in reply['reply_text']
     assert 'доставка вправ активна' not in reply['reply_text']
     assert 'залишилось 0' not in reply['reply_text']
     assert 'Час наступної вправи поки не визначено' in reply['reply_text']
+    assert db.get(models.PlanContinuationAttempt, 1) is None
 
 
 async def test_status_tool_reports_operator_disabled_delivery(chat, monkeypatch):
@@ -280,7 +278,7 @@ async def test_slow_context_database_read_does_not_hold_event_loop(chat, monkeyp
     started = Event()
     release = Event()
 
-    def slow_read(*_args):
+    def slow_read(*_args, **_kwargs):
         started.set()
         assert release.wait(5)
         return {'current_mode': 'NO_ACTIVE_PLAN'}

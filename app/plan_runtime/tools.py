@@ -836,13 +836,16 @@ def get_plan_status(user_id: int, *, authorize: Callable[["Session"], bool] | No
         LifecycleInvariantError,
         LifecycleTransitionError,
         is_completion_ready,
+        project_lifecycle_status,
         read_lifecycle_status,
     )
 
     with SessionLocal() as db:
         delivery_enabled = authorize(db) if authorize is not None else None
         try:
-            status = read_lifecycle_status(db, user_id)
+            status = (
+                project_lifecycle_status(db, user_id) if authorize is not None else read_lifecycle_status(db, user_id)
+            )
         except (LifecycleInvariantError, LifecycleTransitionError) as exc:
             raise ValueError(str(exc)) from exc
 

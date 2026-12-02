@@ -1,5 +1,6 @@
 """Coach evidence on disposable PostgreSQL, with simulated provider/Telegram transport."""
 
+import asyncio
 import json
 import os
 from base64 import b64decode, b64encode
@@ -70,7 +71,7 @@ async def test_revocation_inside_model_turn_rejects_mutation_and_send(connect, m
     result = await orchestrator.handle_incoming_message(user_id, "Зміни налаштування плану")
     assert result["reply_text"] == orchestrator._ACCESS_DENIED_REPLY
     model.assert_awaited_once()
-    transport = SimpleNamespace(answer=AsyncMock())
+    transport = SimpleNamespace(chat=SimpleNamespace(id=user_id), answer=AsyncMock())
     await telegram._send_agent_response(transport, user_id, {"reply_text": "Sensitive old reply"})
     transport.answer.assert_awaited_once_with("Доступ зараз недоступний.")
     with connect() as session:
@@ -168,12 +169,51 @@ def telegram_message(chat_id, message_id, text, *, reply=None):
     return Message.model_validate(data)
 
 
+@pytest.mark.parametrize("ask_for_status", [False, True])
+async def test_coach_reuses_access_in_ingress_and_plan_reads(connect, monkeypatch, ask_for_status):
+    with connect() as session:
+        user, _ = source_plan(session)
+        acknowledge(session, user)
+        chat_id, user_id = user.tg_id, user.id
+        session.commit()
+
+    require_access = Mock(wraps=access.require_access)
+    monkeypatch.setattr(access, "require_access", require_access)
+    monkeypatch.setattr(privacy, "require_access", require_access)
+    read_notice = Mock(wraps=privacy.read_pinned_notice)
+    monkeypatch.setattr(privacy, "read_pinned_notice", read_notice)
+    send = AsyncMock(return_value=telegram_message(chat_id, 401, "Coach response"))
+    monkeypatch.setattr(Message, "answer", send)
+
+    async def answer(**request):
+        require_access.assert_called_once()
+        read_notice.assert_not_called()
+        assert "get_plan_status" in {tool["name"] for tool in request["tools"]}
+        return tool_response("get_plan_status", "{}") if ask_for_status else text_response("Coach response")
+
+    model = provider(monkeypatch, answer)
+    message = telegram_message(chat_id, 400, "Який у мене план?").model_dump(by_alias=True)
+    await telegram.dp.feed_update(telegram.bot, Update.model_validate({
+        "update_id": 400, "message": message,
+    }, context={"bot": telegram.bot}))
+
+    model.assert_awaited_once()
+    assert read_notice.call_count == int(ask_for_status)
+    require_access.assert_called_once()
+    assert require_access.call_args.args[1] == user_id
+    assert isinstance(require_access.call_args.kwargs["locked_user"], db.User)
+    send.assert_awaited_once()
+    assert send.await_args.args[0].startswith("📋 Стан:" if ask_for_status else "Coach response")
+
+
 @pytest.mark.parametrize(("kind", "caption", "failure"), [
     ("photo", None, None),
     ("photo", "Який текст на скриншоті?", None),
     ("document", "Поясни це зображення", None),
     ("photo", "Що тут?", "no_notice"),
     ("photo", "Що тут?", "revoked_during_download"),
+    ("photo", "Що тут?", "revoked_during_cache_invalidation"),
+    ("photo", "Що тут?", "notice_changed_during_cache_invalidation"),
     ("document", "Що тут?", "too_large"),
 ])
 async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, failure):
@@ -214,6 +254,23 @@ async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, f
     show_privacy = AsyncMock()
     monkeypatch.setattr(telegram, "_show_privacy", show_privacy)
 
+    async def invalidate_cache(_user_id, role, _text):
+        if role != "user":
+            return
+        with connect() as session:
+            if failure == "revoked_during_cache_invalidation":
+                access.revoke_entitlement(session, entitlement_id=entitlement)
+            else:
+                deployment = session.get(db.Deployment, session.get(db.AccessEntitlement, entitlement).deployment_id)
+                notice = privacy.register_notice(
+                    session, version=uuid4().hex, notice_text="Updated synthetic notice", location="test",
+                )
+                deployment.notice_version_id = notice.id
+            session.commit()
+
+    if failure in {"revoked_during_cache_invalidation", "notice_changed_during_cache_invalidation"}:
+        monkeypatch.setattr(orchestrator.session_memory, "append_message", invalidate_cache)
+
     async def answer(**request):
         assert request["store"] is False and "tools" not in request
         expected = [{"type": "input_image", "image_url": "data:image/png;base64," +
@@ -234,8 +291,10 @@ async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, f
     download_file.assert_awaited_once()
     if failure:
         model.assert_not_awaited()
-        if failure == "revoked_during_download":
+        if failure in {"revoked_during_download", "revoked_during_cache_invalidation"}:
             send.assert_awaited_once_with("Доступ зараз недоступний.")
+        elif failure == "notice_changed_during_cache_invalidation":
+            send.assert_awaited_once_with(orchestrator._NOTICE_REQUIRED_REPLY, parse_mode=None)
         else:
             send.assert_awaited_once_with("Фото завелике. Надішли зображення розміром до 5 МБ.", parse_mode=None)
         return
@@ -250,11 +309,13 @@ async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, f
         assert entries[1].telegram_image_origin_id == 400
 
 
-async def test_photo_followups_and_exact_replies_select_original_attachment(connect, monkeypatch):
+async def test_only_explicit_replies_reload_photos_and_plain_commands_keep_tools(connect, monkeypatch):
+    from app import lifecycle_reconciliation
+
     with connect() as session:
-        user, _ = source_plan(session)
+        user, plan = source_plan(session)
         acknowledge(session, user)
-        chat_id, user_id = user.tg_id, user.id
+        chat_id, user_id, plan_id = user.tg_id, user.id, plan.id
         session.commit()
 
     get_file = AsyncMock(side_effect=lambda file_id: File(
@@ -270,10 +331,19 @@ async def test_photo_followups_and_exact_replies_select_original_attachment(conn
     monkeypatch.setattr(Bot, "get_file", get_file)
     monkeypatch.setattr(Bot, "download_file", AsyncMock(side_effect=download))
     monkeypatch.setattr(Message, "answer", send)
-    model = provider(monkeypatch, lambda **_: text_response("Coach reply"))
+    monkeypatch.setattr(lifecycle_reconciliation, "reconcile_scheduler_effects", lambda result: result)
+    pause = "Постав план на паузу"
 
-    async def ingest(message_id, *, file_id=None, reply=None):
-        message = telegram_message(chat_id, message_id, "Що це?", reply=reply).model_dump(by_alias=True)
+    def reply_model(**request):
+        if request["input"][-1]["content"] == pause:
+            assert "pause_plan" in {tool["name"] for tool in request["tools"]}
+            return tool_response("pause_plan", "{}")
+        return text_response("Coach reply")
+
+    model = provider(monkeypatch, reply_model)
+
+    async def ingest(message_id, *, text="Що це?", file_id=None, reply=None):
+        message = telegram_message(chat_id, message_id, text, reply=reply).model_dump(by_alias=True)
         if file_id:
             message.pop("text")
             message["photo"] = [{"file_id": file_id, "file_unique_id": file_id, "width": 10, "height": 10}]
@@ -284,8 +354,8 @@ async def test_photo_followups_and_exact_replies_select_original_attachment(conn
     await ingest(100, file_id="first")
     await ingest(102)
     await ingest(104, file_id="second")
-    await ingest(106, reply=telegram_message(chat_id, 100, "First photo"))
-    await ingest(108)
+    await ingest(106, text=pause)
+    await ingest(108, reply=telegram_message(chat_id, 100, "First photo"))
     await ingest(110, reply=telegram_message(chat_id, 101, "First answer"))
     await ingest(112, reply=telegram_message(chat_id + 1, 100, "Other chat"))
     with connect() as session:
@@ -294,14 +364,108 @@ async def test_photo_followups_and_exact_replies_select_original_attachment(conn
         session.commit()
     await ingest(114, reply=telegram_message(chat_id, 101, "Expired photo reference"))
 
-    selected = ["first", "first", "second", "first", "first", "first"]
-    assert [call.args[0] for call in get_file.await_args_list] == selected
+    expected_images = {0: "first", 2: "second", 4: "first", 5: "first"}
+    assert [call.args[0] for call in get_file.await_args_list] == list(expected_images.values())
     inputs = [call.kwargs["input"] for call in model.await_args_list]
     assert len(inputs) == 8
-    for request, file_id in zip(inputs[:6], selected):
-        expected = b64encode(b"\x89PNG\r\n\x1a\n" + file_id.encode()).decode()
-        assert request[-1]["content"][-1]["image_url"] == "data:image/png;base64," + expected
-    assert all(isinstance(request[-1]["content"], str) for request in inputs[6:])
+    for index, request in enumerate(inputs):
+        content = request[-1]["content"]
+        if index in expected_images:
+            expected = b64encode(b"\x89PNG\r\n\x1a\n" + expected_images[index].encode()).decode()
+            assert content[-1]["image_url"] == "data:image/png;base64," + expected
+        else:
+            assert isinstance(content, str)
+    with connect() as session:
+        assert session.get(db.AIPlan, plan_id).status == "paused"
+
+
+async def test_coach_response_blocks_are_ordered_per_chat(connect, monkeypatch):
+    with connect() as session:
+        first_user, _ = source_plan(session)
+        other_user, _ = source_plan(session)
+        acknowledge(session, first_user)
+        acknowledge(session, other_user)
+        chat_id, user_id, other_chat_id = first_user.tg_id, first_user.id, other_user.tg_id
+        session.commit()
+
+    first_part = "а" * 3999
+    last_part = "Кінець першої відповіді"
+    second_reply = "Друга відповідь"
+    first_started = asyncio.Event()
+    second_ready = asyncio.Event()
+    release_first = asyncio.Event()
+    sent = []
+
+    async def send(message, text, **_):
+        sent.append((message.chat.id, text))
+        if text == first_part:
+            first_started.set()
+            await release_first.wait()
+        return telegram_message(message.chat.id, 1000 + len(sent), text)
+
+    async def reply_model(**request):
+        text = request["input"][-1]["content"]
+        if text == "Перше питання":
+            return text_response(f"{first_part}\n\n{last_part}")
+        if text == "Друге питання":
+            second_ready.set()
+            return text_response(second_reply)
+        return text_response("Відповідь іншому учаснику")
+
+    monkeypatch.setattr(Message, "answer", send)
+    provider(monkeypatch, reply_model)
+
+    async def ingest(target_chat_id, message_id, text):
+        message = telegram_message(target_chat_id, message_id, text).model_dump(by_alias=True)
+        await telegram.dp.feed_update(telegram.bot, Update.model_validate({
+            "update_id": message_id, "message": message,
+        }, context={"bot": telegram.bot}))
+
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(ingest(chat_id, 200, "Перше питання"))
+            await first_started.wait()
+            tasks.create_task(ingest(chat_id, 201, "Друге питання"))
+            await second_ready.wait()
+            await ingest(other_chat_id, 202, "Питання іншого учасника")
+            assert sent == [(chat_id, first_part), (other_chat_id, "Відповідь іншому учаснику")]
+            release_first.set()
+
+    assert sent[-2:] == [(chat_id, last_part), (chat_id, second_reply)]
+    with connect() as session:
+        history = session.query(db.ChatHistory).filter_by(user_id=user_id, role="assistant")
+        assert [row.text for row in history.order_by(db.ChatHistory.id)] == [first_part, last_part, second_reply]
+
+
+@pytest.mark.parametrize("begin_deletion", [False, True])
+async def test_history_receipt_survives_entitlement_revocation_but_not_account_deletion(connect, begin_deletion):
+    with connect() as session:
+        user, _ = source_plan(session)
+        entitlement = acknowledge(session, user)
+        user_id, chat_id = user.id, user.tg_id
+        deletion_id = None
+        if begin_deletion:
+            case = privacy.receive_request(
+                session, tg_id=chat_id, kind="deletion", source_operation_id=f"wp052:deletion:{user_id}",
+            )
+            deletion_id = case.id
+        session.commit()
+
+    async def acknowledge_send(text):
+        with connect() as session:
+            if deletion_id is None:
+                access.revoke_entitlement(session, entitlement_id=entitlement)
+            else:
+                privacy.begin_account_deletion(session, deletion_id)
+            session.commit()
+        return telegram_message(chat_id, 200, text)
+
+    message = SimpleNamespace(chat=SimpleNamespace(id=chat_id), answer=acknowledge_send)
+    await telegram._send_agent_response(message, user_id, {"reply_text": "Відповідь уже надіслано"})
+
+    with connect() as session:
+        rows = session.query(db.ChatHistory).filter_by(user_id=user_id).all()
+        assert [row.telegram_message_id for row in rows] == ([] if begin_deletion else [200])
 
 
 async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch):
@@ -362,7 +526,7 @@ async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch)
     assert seen[5:] == [{"kind": "unavailable"}] * 3
 
 
-async def test_coach_provider_outage_leaves_independent_successor(connect, monkeypatch):
+async def test_coach_leaves_ready_cycle_for_scheduler_during_provider_outage(connect, monkeypatch):
     with connect() as session:
         user, plan = source_plan(session)
         acknowledge(session, user)
@@ -371,16 +535,18 @@ async def test_coach_provider_outage_leaves_independent_successor(connect, monke
         session.commit()
 
     def outage(**_):
-        with connect() as session:
-            row = session.get(db.PlanCompletion, plan_id)
-            assert row.state == "pending"
-            assert session.get(db.AIPlan, row.successor_plan_id).status == "active"
         raise TimeoutError("Coach offline")
 
     model = provider(monkeypatch, outage)
     result = await orchestrator.handle_incoming_message(user_id, "Що далі?")
     assert result["reply_text"] == orchestrator._ASSISTANT_UNAVAILABLE
     model.assert_awaited_once()
+    with connect() as session:
+        assert session.get(db.PlanCompletion, plan_id) is None
+        assert session.get(db.AIPlan, plan_id).status == "active"
+    monkeypatch.setattr(scheduler, "SessionLocal", connect)
+    monkeypatch.setattr(scheduler, "_submit_lane", Mock(return_value=True))
+    await asyncio.to_thread(scheduler.request_plan_completion, user_id, plan_id)
     with connect() as session:
         row = session.get(db.PlanCompletion, plan_id)
         assert row.state == "pending"

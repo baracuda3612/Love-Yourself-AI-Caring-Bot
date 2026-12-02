@@ -49,23 +49,18 @@ class ImageReference:
 
 
 def read_image_reference(db, user, incoming_id: int, reply: ReplyReference | None) -> ImageReference | None:
-    """Resolve exact replies or a recent image from the participant's own conversation."""
-    now = datetime.now(timezone.utc)
+    """Resolve an explicit reply to a retained image in the participant's chat."""
+    if reply is None or reply.chat_id != user.tg_id or not reply.message_id:
+        return None
+
     retained = select(
         ChatHistory.telegram_message_id, ChatHistory.telegram_image_file_id,
         ChatHistory.telegram_image_origin_id,
     ).where(
         ChatHistory.user_id == user.id, ChatHistory.telegram_chat_id == user.tg_id,
-        ChatHistory.telegram_message_id < incoming_id, ChatHistory.expires_at > now,
+        ChatHistory.telegram_message_id < incoming_id, ChatHistory.expires_at > datetime.now(timezone.utc),
     )
-    if reply is None:
-        target = db.execute(retained.where(
-            ChatHistory.role == "user", ChatHistory.created_at >= now - timedelta(minutes=5),
-        ).order_by(ChatHistory.created_at.desc(), ChatHistory.id.desc()).limit(1)).one_or_none()
-    else:
-        if reply.chat_id != user.tg_id or not reply.message_id:
-            return None
-        target = db.execute(retained.where(ChatHistory.telegram_message_id == reply.message_id)).one_or_none()
+    target = db.execute(retained.where(ChatHistory.telegram_message_id == reply.message_id)).one_or_none()
     if target and target[2]:
         target = db.execute(retained.where(ChatHistory.telegram_message_id == target[2])).one_or_none()
     return ImageReference(target[0], target[1]) if target and target[1] else None

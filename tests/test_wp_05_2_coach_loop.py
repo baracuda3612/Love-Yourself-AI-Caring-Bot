@@ -120,26 +120,37 @@ def test_telegram_splits_coach_answer_on_safe_boundaries():
     assert telegram._coach_reply_parts("а" * 4000) == ["а" * 4000]
 
 
-@pytest.mark.parametrize("revoke", [False, True])
-async def test_coach_chunk_delivery_only_records_confirmed_parts(monkeypatch, revoke):
+@pytest.mark.parametrize("outcome", ["sent", "send_failed", "account_deleted"])
+async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome):
     from app import access
 
     stored = []
-    db = SimpleNamespace(add=stored.append, commit=lambda: None)
+    db = Mock()
+    db.add.side_effect = stored.append
+    db.query.return_value.filter.return_value.with_for_update.return_value.first.side_effect = [
+        (1,), None if outcome == "account_deleted" else (1,),
+    ]
     monkeypatch.setattr(telegram, "SessionLocal", lambda: nullcontext(db))
     monkeypatch.setattr(telegram.session_memory, "append_message", AsyncMock())
-    monkeypatch.setattr(access, "outbound_claim", Mock(side_effect=[True, None if revoke else True]))
-    monkeypatch.setattr(access, "require_access", lambda *_: None)
+    claim = Mock(return_value=True)
+    monkeypatch.setattr(access, "outbound_claim", claim)
+    require_access = Mock(side_effect=access.AccessDenied())
+    monkeypatch.setattr(access, "require_access", require_access)
     chat = SimpleNamespace(id=1)
     first = SimpleNamespace(chat=chat, message_id=2)
-    answer = AsyncMock(side_effect=[first, RuntimeError("second chunk failed")])
+    second = SimpleNamespace(chat=chat, message_id=3)
+    answer = AsyncMock(side_effect=[first, RuntimeError("second chunk failed") if outcome == "send_failed" else second])
     message = SimpleNamespace(chat=chat, answer=answer)
     prefix = "а" * 3999
-    response = {"reply_text": prefix + "\n\nОстанній абзац."}
-    if revoke:
-        await telegram._send_agent_response(message, 1, response)
-    else:
+    suffix = "Останній абзац."
+    response = {"reply_text": prefix + "\n\n" + suffix}
+    if outcome == "send_failed":
         with pytest.raises(RuntimeError, match="second chunk failed"):
             await telegram._send_agent_response(message, 1, response)
-    assert answer.await_count == (1 if revoke else 2)
-    assert [(row.text, row.telegram_message_id) for row in stored] == [(prefix, 2)]
+    else:
+        await telegram._send_agent_response(message, 1, response)
+    claim.assert_called_once_with(1)
+    require_access.assert_not_called()
+    assert answer.await_count == 2
+    expected = [(prefix, 2), (suffix, 3)] if outcome == "sent" else [(prefix, 2)]
+    assert [(row.text, row.telegram_message_id) for row in stored] == expected

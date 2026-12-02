@@ -9,6 +9,7 @@ from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.dispatcher.flags import get_flag
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.dialects.postgresql import insert
@@ -20,7 +21,7 @@ from app.config import settings
 from app.blocking_db import DBBusyError, run_db, schedule_effects_lane
 from app.db import AIPlan, AIPlanDay, AIPlanStep, ChatHistory, MenuInput, SessionLocal, User, UserEvent, UserProfile
 from app import menu_input, onboarding, user_menu
-from app.orchestrator import handle_incoming_message, session_memory
+from app.orchestrator import CoachIngressAccess, handle_incoming_message, session_memory
 from app.telemetry import log_user_event
 from app.step_action_ingress import PollingStepActions, track_step_action
 from app.telegram_polling import ActorFairDispatcher
@@ -131,20 +132,22 @@ async def _answer_stale_terminal_callback(
     return True
 
 
-def _ensure_user(db, tg_user) -> tuple[User, bool]:
+def _ensure_user(db, tg_user, *, commit=True):
     from app.access import AccessDenied, require_access
     user = db.query(User).filter(User.tg_id == tg_user.id).with_for_update().first()
     if user is None:
         raise AccessDenied()
-    require_access(db, user.id)
+    enrollment = require_access(db, user.id, locked_user=user)
     user.username = tg_user.username
     user.first_name = tg_user.first_name
-    db.commit()
-    return user, False
+    if commit:
+        db.commit()
+    return user, enrollment
 
 
 _COACH_TELEGRAM_REPLY_LIMIT = 4000
 _coach_photo_slots = asyncio.Semaphore(4)
+_coach_send_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
 
 def _coach_reply_parts(text: str | None) -> list[str]:
@@ -303,6 +306,8 @@ class EnrollmentMiddleware(BaseMiddleware):
         actor = getattr(event, 'from_user', None)
         if not actor or not message or message.chat.type != 'private' or message.chat.id != actor.id:
             return
+        if get_flag(data, "checks_enrollment_in_handler"):
+            return await handler(event, data)
         if isinstance(event, Message) and event.text in user_menu.MENU_TEXTS:
             return await handler(event, data)
         if isinstance(event, CallbackQuery) and (event.data or "").startswith("menu:"):
@@ -332,7 +337,7 @@ def _require_enrollment(tg_id):
 _actor_ingress = ActorIngressMiddleware()
 router.message.outer_middleware(_actor_ingress)
 router.callback_query.outer_middleware(_actor_ingress)
-router.message.outer_middleware(EnrollmentMiddleware())
+router.message.middleware(EnrollmentMiddleware())
 router.callback_query.outer_middleware(EnrollmentMiddleware())
 
 
@@ -918,23 +923,27 @@ def _telegram_reply_reference(message) -> ReplyReference | None:
 
 
 def _commit_text_ingress(message, text, *, image_file_id=None):
-    from app.privacy import pinned_notice, NoticeRequired
+    from app.privacy import notice_for_enrollment, NoticeRequired
     from app.plan_drafts.plan_builder_v5 import NoCandidatesError
     from app.plan_finalization import FinalizationError
 
     with SessionLocal() as db:
-        user, _ = _ensure_user(db, message.from_user)
+        user, enrollment = _ensure_user(db, message.from_user, commit=False)
         user_id = user.id
         try:
-            _, notice = pinned_notice(db, user_id, acknowledged=True)
+            deployment, notice = notice_for_enrollment(db, user_id, enrollment, acknowledged=True)
         except NoticeRequired:
-            return user_id, None, None, True, None
+            db.commit()
+            return user_id, None, None, True, None, None
+        ingress_access = CoachIngressAccess(user_id, deployment.id, notice.id, deployment.delivery_enabled)
         if image_file_id:
             # A caption belongs to the Coach turn, never to an open menu field.
             if derive_current_mode(db, user_id) is not CurrentMode.ONBOARDING:
                 _record_coach_message(db, user_id, message, text, image_file_id=image_file_id)
-                db.commit()
-            return user_id, None, None, False, ImageReference(message.message_id, image_file_id)
+            else:
+                ingress_access = None
+            db.commit()
+            return user_id, None, None, False, ImageReference(message.message_id, image_file_id), ingress_access
         screen = None
         image = None
         setup_row = user.onboarding_progress
@@ -960,12 +969,12 @@ def _commit_text_ingress(message, text, *, image_file_id=None):
                     image = read_image_reference(db, user, message.message_id, _telegram_reply_reference(message))
                 _record_coach_message(db, user_id, message, text, image_origin_id=image.message_id if image else None)
         db.commit()
-        return user_id, submitted, screen, False, image
+        return user_id, submitted, screen, False, image, ingress_access
 
 
-@router.message(F.text)
-@router.message(F.photo)
-@router.message(F.document.mime_type.in_(IMAGE_MIME_TYPES))
+@router.message(F.text, flags={"checks_enrollment_in_handler": True})
+@router.message(F.photo, flags={"checks_enrollment_in_handler": True})
+@router.message(F.document.mime_type.in_(IMAGE_MIME_TYPES), flags={"checks_enrollment_in_handler": True})
 async def on_text(message: Message, release_ingress=None):
     from app.access import AccessDenied
 
@@ -984,7 +993,7 @@ async def on_text(message: Message, release_ingress=None):
     text = (message.caption if attachment is not None else message.text) or ""
     ingress_kwargs = {"image_file_id": attachment.file_id} if attachment is not None else {}
     try:
-        user_id, submitted, screen, notice_required, image = await run_db(
+        user_id, submitted, screen, notice_required, image, ingress_access = await run_db(
             _commit_text_ingress, message, text, **ingress_kwargs,
         )
     except AccessDenied:
@@ -1014,7 +1023,7 @@ async def on_text(message: Message, release_ingress=None):
         return
 
     reference = _telegram_reply_reference(message)
-    coach_kwargs = {}
+    coach_kwargs = {"ingress_access": ingress_access}
     if reference is not None:
         coach_kwargs["reply_reference"] = reference
     if image is None:
@@ -1254,10 +1263,11 @@ async def _send_agent_response(
             and sent_chat_id == getattr(getattr(message, "chat", None), "id", None)
         )
         with SessionLocal() as db:
-            from app.access import AccessDenied, require_access
-            try:
-                require_access(db, user_id)
-            except AccessDenied:
+            # Share the account row lock used by erasure.
+            owner = (
+                db.query(User.id).filter(User.id == user_id, User.is_active.is_(True)).with_for_update().first()
+            )
+            if owner is None:
                 return False
             db.add(ChatHistory(
                 user_id=user_id, role="assistant", text=reply_text,
@@ -1271,15 +1281,20 @@ async def _send_agent_response(
     parts = _coach_reply_parts(response.get("reply_text"))
     # A split can cross a markup delimiter. Deliver split replies as plain text.
     send_options = {"parse_mode": None} if plain_text or len(parts) > 1 else {}
-    for index, part in enumerate(parts):
+    chat_id = message.chat.id
+    send_lock = _coach_send_locks.get(chat_id)
+    if send_lock is None:
+        send_lock = asyncio.Lock()
+        _coach_send_locks[chat_id] = send_lock
+    # The single polling writer groups only Coach sends in this chat.
+    async with send_lock:
         if await run_db(outbound_claim, user_id) is None:
-            if index == 0:
-                await message.answer("Доступ зараз недоступний.")
+            await message.answer("Доступ зараз недоступний.")
             return
-        sent_message = await message.answer(part, **send_options)
-        if not await run_db(save_reply, part, sent_message):
-            return
-        await session_memory.append_message(user_id, "assistant", part)
+        for part in parts:
+            sent_message = await message.answer(part, **send_options)
+            if await run_db(save_reply, part, sent_message):
+                await session_memory.append_message(user_id, "assistant", part)
 
 
 __all__ = ["bot", "dp", "router"]

@@ -84,11 +84,12 @@ def lock_deployment(db, deployment_id, *, joining=False, delivery=False, now=Non
     return deployment
 
 
-def require_access(db, user_id, *, delivery=False, now=None):
-    # The lifecycle caller holds the user lock. Standalone callers must also
-    # lock it, so enrollment replacement cannot change the binding mid-check.
-    user = db.query(User).filter(User.id == user_id).populate_existing().with_for_update().first()
-    if user is None or user.is_active is not True:
+def require_access(db, user_id, *, delivery=False, now=None, locked_user=None):
+    # A supplied user must already be row-locked in this transaction.
+    user = locked_user
+    if user is None:
+        user = db.query(User).filter(User.id == user_id).populate_existing().with_for_update().first()
+    if user is None or user.id != user_id or user.is_active is not True:
         raise AccessDenied()
     enrollment = db.query(DeploymentEnrollment).filter(
         DeploymentEnrollment.user_id == user_id, DeploymentEnrollment.ended_at.is_(None)).first()
