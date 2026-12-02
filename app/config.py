@@ -143,7 +143,7 @@ class Settings:
     TZ: str = "Europe/Kyiv"
     MODEL: str = "gpt-5-mini"
     PLAN_MODEL: str = "gpt-4.1-mini"
-    COACH_MODEL: str = "gpt-5.1"
+    COACH_MODEL: str = "gpt-6.2-sol"
     MAX_TOKENS: int = 300
     TEMPERATURE: float = 0.7
     REDIS_URL: str = ""
@@ -276,7 +276,7 @@ class Settings:
             MODEL=source.get("MODEL", "gpt-5-mini").strip() or "gpt-5-mini",
             PLAN_MODEL=source.get("PLAN_MODEL", "gpt-4.1-mini").strip()
             or "gpt-4.1-mini",
-            COACH_MODEL=source.get("COACH_MODEL", "gpt-5.1").strip() or "gpt-5.1",
+            COACH_MODEL=source.get("COACH_MODEL", "").strip() or cls.COACH_MODEL,
             MAX_TOKENS=max_tokens,
             TEMPERATURE=temperature,
             REDIS_URL=redis_url,

@@ -1282,6 +1282,8 @@ async def assistant_agent(
         "input": messages,
         "max_output_tokens": _COACH_MAX_OUTPUT_TOKENS,
     }
+    if settings.COACH_MODEL == "gpt-6.2-sol":
+        request_kwargs["reasoning"] = {"effort": "low"}
     if available_tools:
         request_kwargs["tools"] = available_tools
         request_kwargs["parallel_tool_calls"] = False

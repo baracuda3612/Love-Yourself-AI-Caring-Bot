@@ -101,6 +101,8 @@ async def test_model_budget_and_incomplete_text(chat, monkeypatch):
 
     async def response(**request):
         assert request["max_output_tokens"] == 900
+        assert request["model"] == "gpt-6.2-sol"
+        assert request["reasoning"] == {"effort": "low"}
         result = text_response("Цей початок не можна надсилати")
         result.status = "incomplete"
         return result
