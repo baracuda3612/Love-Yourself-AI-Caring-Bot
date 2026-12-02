@@ -4,6 +4,7 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
+from functools import partial
 from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
@@ -13,6 +14,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy.dialects.postgresql import insert
 
 from app.coach_history import ReplyReference
+from app.coach_images import IMAGE_MIME_TYPES, load_coach_image
 
 from app.config import settings
 from app.blocking_db import DBBusyError, run_db, schedule_effects_lane
@@ -23,9 +25,11 @@ from app.telemetry import log_user_event
 from app.step_action_ingress import PollingStepActions, track_step_action
 from app.telegram_polling import ActorFairDispatcher
 from app.lifecycle import (
+    CurrentMode,
     LifecycleEntitlementError,
     LifecycleOwnershipError,
     LifecycleTransitionError,
+    derive_current_mode,
     transition_owned_plan_step,
 )
 
@@ -140,6 +144,7 @@ def _ensure_user(db, tg_user) -> tuple[User, bool]:
 
 
 _COACH_TELEGRAM_REPLY_LIMIT = 4000
+_coach_photo_slots = asyncio.Semaphore(4)
 
 
 def _coach_reply_text(response: dict) -> str:
@@ -872,7 +877,23 @@ async def _reconcile_menu_schedule(result):
     return hint
 
 
-def _commit_text_ingress(message, text):
+def _record_coach_message(db, user_id, message, text):
+    if text:
+        db.execute(insert(ChatHistory).values(
+            user_id=user_id, role="user", text=text,
+            telegram_chat_id=message.chat.id, telegram_message_id=message.message_id,
+        ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message"))
+    log_user_event(
+        db,
+        user_id=user_id,
+        event_type="user_message",
+        event_source="telegram",
+        source_operation_id=f"telegram:message:{message.chat.id}:{message.message_id}",
+        context={"message_length": len(text)},
+    )
+
+
+def _commit_text_ingress(message, text, *, photo=False):
     from app.privacy import pinned_notice, NoticeRequired
     from app.plan_drafts.plan_builder_v5 import NoCandidatesError
     from app.plan_finalization import FinalizationError
@@ -884,6 +905,12 @@ def _commit_text_ingress(message, text):
             _, notice = pinned_notice(db, user_id, acknowledged=True)
         except NoticeRequired:
             return user_id, None, None, True
+        if photo:
+            # A caption belongs to the Coach turn, never to an open menu field.
+            if derive_current_mode(db, user_id) is not CurrentMode.ONBOARDING:
+                _record_coach_message(db, user_id, message, text)
+                db.commit()
+            return user_id, None, None, False
         screen = None
         setup_row = user.onboarding_progress
         setup_duplicate = setup_row is not None and message.message_id <= setup_row.last_text_message_id
@@ -904,31 +931,33 @@ def _commit_text_ingress(message, text):
                 screen = onboarding.handle_text(user, progress, text)
                 progress.last_text_message_id = message.message_id
             else:
-                db.execute(insert(ChatHistory).values(
-                    user_id=user_id, role="user", text=text,
-                    telegram_chat_id=message.chat.id, telegram_message_id=message.message_id,
-                ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message"))
-                log_user_event(
-                    db,
-                    user_id=user_id,
-                    event_type="user_message",
-                    event_source="telegram",
-                    source_operation_id=(f"telegram:message:{message.chat.id}:{message.message_id}"),
-                    context={"message_length": len(text)},
-                )
+                _record_coach_message(db, user_id, message, text)
         db.commit()
         return user_id, submitted, screen, False
 
 
 @router.message(F.text)
+@router.message(F.photo)
+@router.message(F.document.mime_type.in_(IMAGE_MIME_TYPES))
 async def on_text(message: Message, release_ingress=None):
-    from app.privacy import NoticeRequired
     from app.access import AccessDenied
 
-    text = message.text or ""
-    user_id = None
+    attachment = None
+    if not message.text:
+        photos = getattr(message, "photo", None)
+        document = getattr(message, "document", None)
+        if photos:
+            attachment = photos[-1]
+        elif document and document.mime_type in IMAGE_MIME_TYPES:
+            attachment = document
+    if attachment is not None and (
+        message.chat.type != "private" or not message.from_user or message.from_user.id != message.chat.id
+    ):
+        return
+    text = (message.caption if attachment is not None else message.text) or ""
+    ingress_kwargs = {"photo": True} if attachment is not None else {}
     try:
-        user_id, submitted, screen, notice_required = await run_db(_commit_text_ingress, message, text)
+        user_id, submitted, screen, notice_required = await run_db(_commit_text_ingress, message, text, **ingress_kwargs)
     except AccessDenied:
         await message.answer("Доступ зараз недоступний.")
         return
@@ -962,13 +991,24 @@ async def on_text(message: Message, release_ingress=None):
         reference = ReplyReference(None, None)
     else:
         reference = None
-    if reference is None:
-        response = await handle_incoming_message(user_id, text)
+    coach_kwargs = {}
+    if reference is not None:
+        coach_kwargs["reply_reference"] = reference
+    if attachment is None:
+        response = await handle_incoming_message(user_id, text, **coach_kwargs)
     else:
-        response = await handle_incoming_message(user_id, text, reply_reference=reference)
+        if _coach_photo_slots.locked():
+            await message.answer("Зараз Coach обробляє багато фото. Спробуй ще раз за кілька секунд.")
+            return
+        coach_kwargs["load_image"] = partial(load_coach_image, message.bot, attachment)
+        async with _coach_photo_slots:
+            response = await handle_incoming_message(user_id, text, **coach_kwargs)
     if not isinstance(response, dict) or "reply_text" not in response:
         raise RuntimeError("handle_incoming_message response must include reply_text")
-    await _send_agent_response(message, user_id, response)
+    if attachment is None:
+        await _send_agent_response(message, user_id, response)
+    else:
+        await _send_agent_response(message, user_id, response, plain_text=True)
 
 async def _send_setup_screen(message, user_id, screen):
     from app.access import outbound_claim
@@ -1175,13 +1215,14 @@ async def handle_task_feedback(callback_query: CallbackQuery):
     await _project_step_status(step_id)
 
 
-async def _send_agent_response(message: Message, user_id: int, response: dict) -> None:
+async def _send_agent_response(message: Message, user_id: int, response: dict, *, plain_text=False) -> None:
     from app.access import outbound_claim
     if await run_db(outbound_claim, user_id) is None:
         await message.answer("Доступ зараз недоступний.")
         return
     reply_text = _coach_reply_text(response)
-    sent_message = await message.answer(reply_text)
+    send_options = {"parse_mode": None} if plain_text else {}
+    sent_message = await message.answer(reply_text, **send_options)
     sent_chat_id = getattr(getattr(sent_message, "chat", None), "id", None)
     sent_message_id = getattr(sent_message, "message_id", None)
     confirmed_identity = (

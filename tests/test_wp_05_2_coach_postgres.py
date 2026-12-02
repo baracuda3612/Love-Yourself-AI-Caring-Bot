@@ -2,16 +2,18 @@
 
 import json
 import os
+from base64 import b64decode, b64encode
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from aiogram.types import Message
+from aiogram import Bot
+from aiogram.types import File, Message, Update
 from sqlalchemy.orm import Session
 
-from app import access, coach_history, db, lifecycle, orchestrator, privacy, scheduler, telegram
+from app import access, coach_history, coach_images, db, lifecycle, orchestrator, privacy, scheduler, telegram
 from test_wp_03_5_postgres_completion import pg_engine, source_plan, terminalize
 from test_wp_05_1_coach_context import provider, tool_response
 from test_wp_05_2_coach_loop import text_response
@@ -164,6 +166,86 @@ def telegram_message(chat_id, message_id, text, *, reply=None):
     if reply is not None:
         data["reply_to_message"] = reply
     return Message.model_validate(data)
+
+
+@pytest.mark.parametrize(("kind", "caption", "failure"), [
+    ("photo", None, None),
+    ("photo", "Який текст на скриншоті?", None),
+    ("document", "Поясни це зображення", None),
+    ("photo", "Що тут?", "no_notice"),
+    ("photo", "Що тут?", "revoked_during_download"),
+    ("document", "Що тут?", "too_large"),
+])
+async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, failure):
+    with connect() as session:
+        user, _ = source_plan(session)
+        entitlement = acknowledge(session, user) if failure != "no_notice" else None
+        chat_id, user_id = user.tg_id, user.id
+        session.commit()
+
+    # Static 1 × 1 PNG. Simulate the provider and Telegram transport only.
+    image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGioAAAAASUVORK5CYII=")
+    file = {"file_id": "test-image", "file_unique_id": "test-unique", "file_size": len(image)}
+    media = {"photo": [{**file, "width": 1, "height": 1}]} if kind == "photo" else {
+        "document": {**file, "mime_type": "image/png", "file_name": "screenshot.png"},
+    }
+    update = Update.model_validate({"update_id": 1, "message": {
+        "message_id": 400, "date": datetime.now(timezone.utc),
+        "chat": {"id": chat_id, "type": "private"},
+        "from": {"id": chat_id, "first_name": "Test", "is_bot": False},
+        "caption": caption, **media,
+    }}, context={"bot": telegram.bot})
+
+    async def download(_path, *, destination):
+        if failure == "revoked_during_download":
+            with connect() as session:
+                access.revoke_entitlement(session, entitlement_id=entitlement)
+                session.commit()
+        destination.write(image)
+        if failure == "too_large":
+            destination.write(b"x" * coach_images._MAX_BYTES)
+
+    get_file = AsyncMock(return_value=File(**file, file_path="photos/test.png"))
+    download_file = AsyncMock(side_effect=download)
+    send = AsyncMock(return_value=telegram_message(chat_id, 401, "На скриншоті є <текст>."))
+    monkeypatch.setattr(Bot, "get_file", get_file)
+    monkeypatch.setattr(Bot, "download_file", download_file)
+    monkeypatch.setattr(Message, "answer", send)
+    show_privacy = AsyncMock()
+    monkeypatch.setattr(telegram, "_show_privacy", show_privacy)
+
+    async def answer(**request):
+        assert request["store"] is False and "tools" not in request
+        expected = [{"type": "input_image", "image_url": "data:image/png;base64," +
+                     b64encode(image).decode(), "detail": "high"}]
+        if caption:
+            expected.insert(0, {"type": "input_text", "text": caption})
+        assert request["input"][-1] == {"role": "user", "content": expected}
+        return text_response("На скриншоті є <текст>.")
+
+    model = provider(monkeypatch, answer)
+    await telegram.dp.feed_update(telegram.bot, update)
+    if failure == "no_notice":
+        show_privacy.assert_awaited_once()
+        get_file.assert_not_awaited()
+        model.assert_not_awaited()
+        return
+    get_file.assert_awaited_once_with("test-image")
+    download_file.assert_awaited_once()
+    if failure:
+        model.assert_not_awaited()
+        if failure == "revoked_during_download":
+            send.assert_awaited_once_with("Доступ зараз недоступний.")
+        else:
+            send.assert_awaited_once_with("Фото завелике. Надішли зображення розміром до 5 МБ.", parse_mode=None)
+        return
+    model.assert_awaited_once()
+    send.assert_awaited_once_with("На скриншоті є <текст>.", parse_mode=None)
+    with connect() as session:
+        entries = session.query(db.ChatHistory).filter_by(user_id=user_id).order_by(db.ChatHistory.id).all()
+        assert [(entry.role, entry.text) for entry in entries] == (
+            ([('user', caption)] if caption else []) + [('assistant', 'На скриншоті є <текст>.')]
+        )
 
 
 async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch):

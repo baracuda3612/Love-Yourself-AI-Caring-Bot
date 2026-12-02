@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -14,6 +15,7 @@ from app.blocking_db import DBBusyError, run_db
 from app.active_days import resolve_active_days, resolve_timezone
 from app.config import settings
 from app.coach_history import HISTORY_TOOLS, ReplyReference, read_history, read_reply
+from app.coach_images import CoachImageError
 from app.db import (
     AIPlan,
     AIPlanDay,
@@ -1171,6 +1173,7 @@ async def handle_incoming_message(
     message_text: str,
     *,
     reply_reference: ReplyReference | None = None,
+    load_image: Callable[[], Awaitable[str]] | None = None,
 ) -> Dict[str, Any]:
     """
     Main orchestrator:
@@ -1208,7 +1211,14 @@ async def handle_incoming_message(
         await _auto_complete_plan_if_needed_for_user_id(user_id)
     except (AccessDenied, LifecycleEntitlementError):
         return _finalize_reply(_ACCESS_DENIED_REPLY)
-    await session_memory.append_message(user_id, "user", message_text)
+    image_data_url = None
+    if load_image is None:
+        await session_memory.append_message(user_id, "user", message_text)
+    else:
+        try:
+            image_data_url = await load_image()
+        except CoachImageError as exc:
+            return _finalize_reply(str(exc))
 
     try:
         if reply_reference is None:
@@ -1224,9 +1234,15 @@ async def handle_incoming_message(
     if context_payload.get("current_mode") == CurrentMode.ONBOARDING.value:
         return _finalize_reply(SETUP_FALLBACK)
 
-    offered_tools = assistant_tools(context_payload)
+    # Photo analysis does not authorize account or plan operations.
+    offered_tools = assistant_tools(context_payload) if load_image is None else []
+    image_kwargs = {}
+    if image_data_url is not None:
+        if message_text:
+            await session_memory.append_message(user_id, "user", message_text)
+        image_kwargs["image_data_url"] = image_data_url
     try:
-        worker_result = await assistant_agent(context_payload, available_tools=offered_tools)
+        worker_result = await assistant_agent(context_payload, available_tools=offered_tools, **image_kwargs)
     except Exception as exc:
         logger.warning("coach_turn_unavailable type=%s", type(exc).__name__)
         return _finalize_reply(_ASSISTANT_UNAVAILABLE)

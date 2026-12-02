@@ -1317,6 +1317,9 @@ original references.
   user's chat and pass verified context with the initial model request. Cover
   user and AI assistant messages, delivered exercises, and completion summaries.
   Mark missing or unverified references as unavailable.
+* accept a photo or screenshot with an optional caption in one Coach request.
+  Photo turns return text. Retain the caption and response as text, without
+  retaining the image file in the application's conversation history.
 
 Semantic search of old chat and automatic recovery of expired action intent
 remain in the backlog. Sequential multi-tool requests in one Coach turn are
