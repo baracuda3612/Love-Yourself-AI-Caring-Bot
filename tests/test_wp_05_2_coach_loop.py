@@ -1,6 +1,7 @@
 """The first provider response selects work; the second can only voice evidence."""
 
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -96,10 +97,10 @@ async def test_reply_stays_bound_to_exact_delivery_in_model_request(chat, monkey
 async def test_model_budget_and_incomplete_text(chat, monkeypatch):
     from app.config import settings
 
-    monkeypatch.setattr(settings, "MAX_TOKENS", 32768)
+    monkeypatch.setattr(settings, "MAX_TOKENS", 300)
 
     async def response(**request):
-        assert request["max_output_tokens"] == 300
+        assert request["max_output_tokens"] == 900
         result = text_response("Цей початок не можна надсилати")
         result.status = "incomplete"
         return result
@@ -110,6 +111,33 @@ async def test_model_budget_and_incomplete_text(chat, monkeypatch):
     model.assert_awaited_once()
 
 
-def test_telegram_replaces_overlong_coach_answer():
-    assert "повну відповідь" in telegram._coach_reply_text({"reply_text": "а" * 4001})
-    assert telegram._coach_reply_text({"reply_text": "а" * 4000}) == "а" * 4000
+def test_telegram_splits_coach_answer_on_safe_boundaries():
+    paragraph = "а" * 3996
+    assert telegram._coach_reply_parts(paragraph + "\n\n🙂🙂") == [paragraph, "🙂🙂"]
+    assert telegram._coach_reply_parts("🙂" * 2002) == ["🙂" * 2000, "🙂" * 2]
+    assert telegram._coach_reply_parts("а" * 4000) == ["а" * 4000]
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_coach_chunk_delivery_only_records_confirmed_parts(monkeypatch, revoke):
+    from app import access
+
+    stored = []
+    db = SimpleNamespace(add=stored.append, commit=lambda: None)
+    monkeypatch.setattr(telegram, "SessionLocal", lambda: nullcontext(db))
+    monkeypatch.setattr(telegram.session_memory, "append_message", AsyncMock())
+    monkeypatch.setattr(access, "outbound_claim", Mock(side_effect=[True, None if revoke else True]))
+    monkeypatch.setattr(access, "require_access", lambda *_: None)
+    chat = SimpleNamespace(id=1)
+    first = SimpleNamespace(chat=chat, message_id=2)
+    answer = AsyncMock(side_effect=[first, RuntimeError("second chunk failed")])
+    message = SimpleNamespace(chat=chat, answer=answer)
+    prefix = "а" * 3999
+    response = {"reply_text": prefix + "\n\nОстанній абзац."}
+    if revoke:
+        await telegram._send_agent_response(message, 1, response)
+    else:
+        with pytest.raises(RuntimeError, match="second chunk failed"):
+            await telegram._send_agent_response(message, 1, response)
+    assert answer.await_count == (1 if revoke else 2)
+    assert [(row.text, row.telegram_message_id) for row in stored] == [(prefix, 2)]

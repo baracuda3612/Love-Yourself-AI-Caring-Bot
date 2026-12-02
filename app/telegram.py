@@ -147,12 +147,25 @@ _COACH_TELEGRAM_REPLY_LIMIT = 4000
 _coach_photo_slots = asyncio.Semaphore(4)
 
 
-def _coach_reply_text(response: dict) -> str:
-    # Check all Coach replies at the Telegram boundary.
-    text = response.get("reply_text")
-    if isinstance(text, str) and 0 < len(text) <= _COACH_TELEGRAM_REPLY_LIMIT and text.strip():
-        return text
-    return "Не вдалося надіслати повну відповідь. Спробуй коротше сформулювати запит."
+def _coach_reply_parts(text: str | None) -> list[str]:
+    if not isinstance(text, str) or not text.strip():
+        return ["Не вдалося надіслати повну відповідь. Спробуй коротше сформулювати запит."]
+    parts = []
+    remaining = text.strip()
+    limit = _COACH_TELEGRAM_REPLY_LIMIT
+    while len(remaining.encode("utf-16-le")) > limit * 2:
+        # Use a UTF-16 budget so emoji are also safe at the transport boundary.
+        window = remaining[:limit].encode("utf-16-le")[:limit * 2].decode("utf-16-le", errors="ignore")
+        for separator in ("\n\n", "\n", ". ", "! ", "? ", " "):
+            split_at = window.rfind(separator, len(window) // 2)
+            if split_at != -1:
+                window = window[:split_at + len(separator)]
+                break
+        parts.append(window.rstrip())
+        remaining = remaining[len(window):].lstrip()
+    if remaining:
+        parts.append(remaining)
+    return parts
 
 
 @router.message(Command("start"))
@@ -1217,21 +1230,15 @@ async def handle_task_feedback(callback_query: CallbackQuery):
 
 async def _send_agent_response(message: Message, user_id: int, response: dict, *, plain_text=False) -> None:
     from app.access import outbound_claim
-    if await run_db(outbound_claim, user_id) is None:
-        await message.answer("Доступ зараз недоступний.")
-        return
-    reply_text = _coach_reply_text(response)
-    send_options = {"parse_mode": None} if plain_text else {}
-    sent_message = await message.answer(reply_text, **send_options)
-    sent_chat_id = getattr(getattr(sent_message, "chat", None), "id", None)
-    sent_message_id = getattr(sent_message, "message_id", None)
-    confirmed_identity = (
-        isinstance(sent_message_id, int) and sent_message_id > 0
-        and isinstance(sent_chat_id, int)
-        and sent_chat_id == getattr(getattr(message, "chat", None), "id", None)
-    )
 
-    def save_reply():
+    def save_reply(reply_text, sent_message):
+        sent_chat_id = getattr(getattr(sent_message, "chat", None), "id", None)
+        sent_message_id = getattr(sent_message, "message_id", None)
+        confirmed_identity = (
+            isinstance(sent_message_id, int) and sent_message_id > 0
+            and isinstance(sent_chat_id, int)
+            and sent_chat_id == getattr(getattr(message, "chat", None), "id", None)
+        )
         with SessionLocal() as db:
             from app.access import AccessDenied, require_access
             try:
@@ -1246,8 +1253,18 @@ async def _send_agent_response(message: Message, user_id: int, response: dict, *
             db.commit()
         return True
 
-    if await run_db(save_reply):
-        await session_memory.append_message(user_id, "assistant", reply_text)
+    parts = _coach_reply_parts(response.get("reply_text"))
+    # A split can cross a markup delimiter. Deliver split replies as plain text.
+    send_options = {"parse_mode": None} if plain_text or len(parts) > 1 else {}
+    for index, part in enumerate(parts):
+        if await run_db(outbound_claim, user_id) is None:
+            if index == 0:
+                await message.answer("Доступ зараз недоступний.")
+            return
+        sent_message = await message.answer(part, **send_options)
+        if not await run_db(save_reply, part, sent_message):
+            return
+        await session_memory.append_message(user_id, "assistant", part)
 
 
 __all__ = ["bot", "dp", "router"]

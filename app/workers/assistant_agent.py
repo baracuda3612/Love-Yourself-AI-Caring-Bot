@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 # Dedicated ceiling for chat replies, even if other model tasks use a larger budget.
-_COACH_MAX_OUTPUT_TOKENS = 300
+_COACH_MAX_OUTPUT_TOKENS = 900
 
 PRODUCT_MAP_PATH = (
     Path(__file__).resolve().parents[2]
@@ -1280,7 +1280,7 @@ async def assistant_agent(
         "store": False,
         "model": settings.COACH_MODEL,
         "input": messages,
-        "max_output_tokens": min(settings.MAX_TOKENS, _COACH_MAX_OUTPUT_TOKENS),
+        "max_output_tokens": _COACH_MAX_OUTPUT_TOKENS,
     }
     if available_tools:
         request_kwargs["tools"] = available_tools
