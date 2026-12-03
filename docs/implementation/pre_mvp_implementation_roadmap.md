@@ -1238,7 +1238,8 @@ production capacity remain `NOT_PROVEN`.
 
 ## 11. Block 5 — AI assistant integration and bounded agency
 
-**Status:** `IN PROGRESS` for integration: WP-05.1 is verified; WP-05.2…05.4 remain open.
+**Status:** `IN PROGRESS` for integration. WP-05.1 and WP-05.2 are verified.
+WP-05.3 and WP-05.4 remain open.
 
 **Depends on:** canonical services from B2 and access/context from B4  
 **Objective:** make the AI assistant reactive, grounded, secure, and non-essential to core
@@ -1290,8 +1291,10 @@ original references.
 
 ### WP-05.2 — Implement the bounded tool-result loop
 
-**Status:** `READY` after WP-SCALE-01 integration. Start from the
-[WP-05.2 handoff](work_packages/WP-05.2_start_message.md).
+**Status:** `VERIFIED` for integration. The founder merged
+[PR #279](https://github.com/baracuda3612/Love-Yourself-AI-Caring-Bot/pull/279)
+on 2026-12-03 as `a21fe33`. See the [implementation contract](work_packages/WP-05.2_start_message.md)
+and the [verification record](work_packages/WP-05.2_evidence.md#закриття-інтеграції).
 
 **Scope**
 
@@ -1321,7 +1324,8 @@ original references.
   Photo turns return text. Retain the caption and response as text, without
   retaining the image file in the application's conversation history.
 
-Semantic search of old chat and automatic recovery of expired action intent
+Semantic search of old chat, automatic selection of earlier photos by meaning
+or position, album analysis, and automatic recovery of expired action intent
 remain in the backlog. Sequential multi-tool requests in one Coach turn are
 also deferred. Revisit them after the pilot shows repeat use and real requests
 that need multiple operations. Put Telegram voice message transcription in the
@@ -1333,7 +1337,8 @@ messages into Coach text input and return a text reply.
 
 ### WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
 
-**Status:** `NOT STARTED` — depends on WP-05.2 and the listed prerequisites.
+**Status:** `NOT STARTED`. WP-05.2 is merged. The WP-04.2 and DG-04
+prerequisites are listed in the [dependency table](#critical-package-dependency-register).
 
 **Scope**
 
@@ -1367,7 +1372,9 @@ messages into Coach text input and return a text reply.
   configuration. Use the WP-05.4 regression suite for behavior comparison
   and WP-09.3 for the release decision and rollback procedure.
 * one in-flight AI assistant worker per user and bounded admission. Preserve
-  Telegram menu and exercise actions when Coach workers are full;
+  Telegram menu and exercise actions when Coach workers are full. Cover the
+  WP-05.2 case where two Coach turns occupy both slots for one participant
+  while the second response waits to be sent in that chat;
 * measure arrival to the model request, the validated tool decision when used,
   backend work, and Telegram send acknowledgement. Measure device arrival
   separately;
@@ -2021,7 +2028,7 @@ block exit gate passes.
 - [x] WP-SCALE-01 annex — Repair verified bottlenecks in completed packages
 - [ ] B5 — AI assistant integration and bounded agency
   - [x] WP-05.1 — Build canonical AI assistant context and plan-aware tool exposure
-  - [ ] WP-05.2 — Implement the bounded tool-result loop
+  - [x] WP-05.2 — Implement the bounded tool-result loop
   - [ ] WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
   - [ ] WP-05.4 — AI assistant acceptance and regression suite
 - [ ] B6 — Independent exercise-on-demand channel
@@ -2052,9 +2059,9 @@ block exit gate passes.
 
 | Field | Value |
 |---|---|
-| Current package | [WP-05.2 — bounded tool-result loop](work_packages/WP-05.2_start_message.md) |
-| Status | `READY`. WP-05.1 and the WP-03.5 follow-up merged in PR #275. WP-SCALE-01 merged in PR #277. B5 remains `IN PROGRESS`. |
-| Next action | After this documentation PR merges, synchronize `implementation/pre-mvp` and start WP-05.2 in a fresh session and branch. Use the [start message](work_packages/WP-05.2_start_message.md) and the [roadmap scope](#wp-052--implement-the-bounded-tool-result-loop). |
+| Last completed package | [WP-05.2 — bounded tool-result loop](work_packages/WP-05.2_evidence.md#закриття-інтеграції), merged in PR #279. |
+| Next package | [WP-05.3 — failure, privacy, concurrency, and cost boundaries](#wp-053--add-failure-privacy-concurrency-and-cost-boundaries). `NOT STARTED`. B5 remains `IN PROGRESS`. |
+| Next action | After the documentation PR merges, synchronize `implementation/pre-mvp`. Begin WP-05.3 in a fresh session when assigned and record the DG-04 disposition. |
 | Open release acceptance | Read [A43-01…06](work_packages/WP-04.3_acceptance_followups.md) when preparing WP-09.1, WP-09.3, WP-09.4, WP-10.1, WP-10.2 and WP-10.3. Carry each assigned scenario and its expected result and evidence into the owning WP plan. G1/G3/G4 and the applicable medical/device gates remain in force. |
 
 ### Private founder log
