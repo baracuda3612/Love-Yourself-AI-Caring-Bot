@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 from aiogram import Bot, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.dispatcher.flags import get_flag
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.dialects.postgresql import insert
@@ -1200,9 +1201,18 @@ async def _handle_step_action(callback_query: CallbackQuery, target: str, receiv
         logger.exception("Exercise action failed step=%s", step_id)
         await callback_query.answer("Не вдалося зберегти дію. Спробуй ще раз")
         return
-    await callback_query.answer(_STEP_REPLIES[transition.status])
     from app.scheduler import request_plan_completion
-    await asyncio.to_thread(request_plan_completion, transition.user_id, transition.plan_id)
+
+    async def acknowledge_action():
+        try:
+            await callback_query.answer(_STEP_REPLIES[transition.status])
+        except TelegramAPIError:
+            logger.warning("Exercise callback acknowledgement failed step=%s", step_id)
+
+    await asyncio.gather(
+        acknowledge_action(),
+        asyncio.to_thread(request_plan_completion, transition.user_id, transition.plan_id),
+    )
     await _project_step_status(step_id)
 
 
@@ -1293,8 +1303,9 @@ async def _send_agent_response(
             return
         for part in parts:
             sent_message = await message.answer(part, **send_options)
-            if await run_db(save_reply, part, sent_message):
-                await session_memory.append_message(user_id, "assistant", part)
+            if not await run_db(save_reply, part, sent_message):
+                return
+            await session_memory.append_message(user_id, "assistant", part)
 
 
 __all__ = ["bot", "dp", "router"]

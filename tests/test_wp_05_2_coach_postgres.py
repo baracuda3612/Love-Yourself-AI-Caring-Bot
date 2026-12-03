@@ -11,7 +11,9 @@ from uuid import uuid4
 
 import pytest
 from aiogram import Bot
-from aiogram.types import File, Message, Update
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import AnswerCallbackQuery
+from aiogram.types import CallbackQuery, File, Message, Update
 from sqlalchemy.orm import Session
 
 from app import access, coach_history, coach_images, db, lifecycle, orchestrator, privacy, scheduler, telegram
@@ -451,21 +453,27 @@ async def test_history_receipt_survives_entitlement_revocation_but_not_account_d
             deletion_id = case.id
         session.commit()
 
-    async def acknowledge_send(text):
-        with connect() as session:
-            if deletion_id is None:
-                access.revoke_entitlement(session, entitlement_id=entitlement)
-            else:
-                privacy.begin_account_deletion(session, deletion_id)
-            session.commit()
-        return telegram_message(chat_id, 200, text)
+    sent = []
 
+    async def acknowledge_send(text, **_kwargs):
+        if not sent:
+            with connect() as session:
+                if deletion_id is None:
+                    access.revoke_entitlement(session, entitlement_id=entitlement)
+                else:
+                    privacy.begin_account_deletion(session, deletion_id)
+                session.commit()
+        sent.append(text)
+        return telegram_message(chat_id, 199 + len(sent), text)
+
+    first_part, second_part = "а" * 3999, "Продовження відповіді"
     message = SimpleNamespace(chat=SimpleNamespace(id=chat_id), answer=acknowledge_send)
-    await telegram._send_agent_response(message, user_id, {"reply_text": "Відповідь уже надіслано"})
+    await telegram._send_agent_response(message, user_id, {"reply_text": f"{first_part}\n\n{second_part}"})
 
+    assert sent == ([first_part] if begin_deletion else [first_part, second_part])
     with connect() as session:
-        rows = session.query(db.ChatHistory).filter_by(user_id=user_id).all()
-        assert [row.telegram_message_id for row in rows] == ([] if begin_deletion else [200])
+        rows = session.query(db.ChatHistory).filter_by(user_id=user_id).order_by(db.ChatHistory.id).all()
+        assert [row.telegram_message_id for row in rows] == ([] if begin_deletion else [200, 201])
 
 
 async def test_telegram_reply_uses_exact_retained_receipts(connect, monkeypatch):
@@ -551,3 +559,55 @@ async def test_coach_leaves_ready_cycle_for_scheduler_during_provider_outage(con
         row = session.get(db.PlanCompletion, plan_id)
         assert row.state == "pending"
         assert session.get(db.AIPlan, row.successor_plan_id).status == "active"
+
+
+async def test_last_exercise_starts_successor_while_callback_acknowledgement_fails(connect, monkeypatch):
+    with connect() as session:
+        user, plan = source_plan(session)
+        acknowledge(session, user)
+        now = datetime.now(timezone.utc)
+        last = terminalize(session, user, plan, at=now, leave=1)[-1]
+        last.scheduled_for, last.expires_at = now - timedelta(hours=1), now + timedelta(hours=1)
+        lifecycle.transition_plan_step(
+            session, user_id=user.id, step_id=last.id, target_status="delivered",
+            source_operation_id=f"wp052:last-delivery:{last.id}", occurred_at=now - timedelta(minutes=1),
+        )
+        record_delivery(session, user, last, 500, now - timedelta(minutes=1))
+        chat_id, plan_id, step_id = user.tg_id, plan.id, last.id
+        session.commit()
+
+    completion_finished = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    request_completion = scheduler.request_plan_completion
+
+    def complete_after_commit(user_id, source_plan_id):
+        request_completion(user_id, source_plan_id)
+        loop.call_soon_threadsafe(completion_finished.set)
+
+    async def fail_acknowledgement(_text):
+        await asyncio.wait_for(completion_finished.wait(), timeout=5)
+        raise TelegramNetworkError(AnswerCallbackQuery(callback_query_id="last-exercise"), "test outage")
+
+    answer = AsyncMock(side_effect=fail_acknowledgement)
+    monkeypatch.setattr(CallbackQuery, "answer", answer)
+    monkeypatch.setattr(telegram, "_project_step_status", AsyncMock())
+    monkeypatch.setattr(scheduler, "SessionLocal", connect)
+    monkeypatch.setattr(scheduler, "request_plan_completion", complete_after_commit)
+    monkeypatch.setattr(scheduler, "_submit_lane", Mock(return_value=True))
+
+    message = telegram_message(chat_id, 500, "Остання вправа").model_dump(by_alias=True)
+    update = Update.model_validate({
+        "update_id": 500,
+        "callback_query": {
+            "id": "last-exercise", "from": message["from"], "message": message,
+            "chat_instance": "test", "data": f"task_complete:{step_id}",
+        },
+    }, context={"bot": telegram.bot})
+    await telegram.dp.feed_update(telegram.bot, update)
+
+    answer.assert_awaited_once_with("Виконано")
+    with connect() as session:
+        assert session.get(db.AIPlanStep, step_id).step_status == "completed"
+        receipt = session.get(db.PlanCompletion, plan_id)
+        assert receipt is not None and receipt.state == "pending"
+        assert session.get(db.AIPlan, receipt.successor_plan_id).status == "active"

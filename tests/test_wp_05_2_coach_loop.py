@@ -128,7 +128,7 @@ async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome
     db = Mock()
     db.add.side_effect = stored.append
     db.query.return_value.filter.return_value.with_for_update.return_value.first.side_effect = [
-        (1,), None if outcome == "account_deleted" else (1,),
+        None if outcome == "account_deleted" else (1,), (1,),
     ]
     monkeypatch.setattr(telegram, "SessionLocal", lambda: nullcontext(db))
     monkeypatch.setattr(telegram.session_memory, "append_message", AsyncMock())
@@ -151,6 +151,10 @@ async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome
         await telegram._send_agent_response(message, 1, response)
     claim.assert_called_once_with(1)
     require_access.assert_not_called()
-    assert answer.await_count == 2
-    expected = [(prefix, 2), (suffix, 3)] if outcome == "sent" else [(prefix, 2)]
-    assert [(row.text, row.telegram_message_id) for row in stored] == expected
+    assert answer.await_count == (1 if outcome == "account_deleted" else 2)
+    expected = {
+        "sent": [(prefix, 2), (suffix, 3)],
+        "send_failed": [(prefix, 2)],
+        "account_deleted": [],
+    }
+    assert [(row.text, row.telegram_message_id) for row in stored] == expected[outcome]
