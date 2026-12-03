@@ -32,6 +32,11 @@ def utcnow():
 
 def pinned_notice(db, user_id, *, acknowledged=False):
     enrollment = require_access(db, user_id)
+    return notice_for_enrollment(db, user_id, enrollment, acknowledged=acknowledged)
+
+
+def notice_for_enrollment(db, user_id, enrollment, *, acknowledged=False):
+    """Read the notice using access already checked and locked in this transaction."""
     deployment = db.get(models.Deployment, enrollment.deployment_id)
     notice = db.get(models.PrivacyNoticeVersion, deployment.notice_version_id)
     if (notice is None or not notice.notice_text or notice.retired_at is not None

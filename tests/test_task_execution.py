@@ -240,9 +240,9 @@ async def test_polling_menu_opens_while_same_actors_coach_reply_waits(monkeypatc
 
     async def run_db(operation, *args):
         if operation == telegram._commit_text_ingress:
-            return actor, None, None, False
+            return actor, None, None, False, None, telegram.CoachIngressAccess(actor, 1, 1, True)
 
-    async def coach(*_args):
+    async def coach(*_args, **_kwargs):
         coach_waiting.set()
         await allow_reply.wait()
         return {"reply_text": "Test reply"}

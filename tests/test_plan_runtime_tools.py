@@ -142,6 +142,7 @@ def test_direct_time_tools_update_authority_and_reschedule_active_steps(
         "slot": slot,
         "hhmm": "15:30",
         "source_operation_id": "coach:time-1",
+        "validate_context": None,
     }
     assert result == {
         "status": "ok",
@@ -271,7 +272,8 @@ def test_pause_passes_stable_source_operation_and_writes_no_mirror(monkeypatch):
 
     monkeypatch.setattr(database, "SessionLocal", lambda: nullcontext(fake_db))
 
-    def fake_transition(db, *, user_id, operation, source_operation_id):
+    def fake_transition(db, *, user_id, operation, source_operation_id, validate_context):
+        assert validate_context is None
         captured.update(
             db=db,
             user_id=user_id,

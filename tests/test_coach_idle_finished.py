@@ -313,4 +313,4 @@ async def test_coach_agent_sends_only_tools_available_in_current_state(
     if expected_names is None:
         assert "tools" not in captured
     else:
-        assert {tool["name"] for tool in captured["tools"]} == expected_names
+        assert {tool["name"] for tool in captured["tools"]} == expected_names | assistant_agent.HISTORY_TOOLS

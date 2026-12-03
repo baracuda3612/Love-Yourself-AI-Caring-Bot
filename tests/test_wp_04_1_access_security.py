@@ -505,27 +505,26 @@ async def test_revocation_during_coach_generation_denies_reply_and_history(monke
         async def append_message(self, user_id, role, text):
             self.messages.append((user_id, role, text))
     memory = Memory()
-    async def no_completion(_user_id): return None
     monkeypatch.setattr(orchestrator, 'session_memory', memory)
     monkeypatch.setattr(telegram, 'session_memory', memory)
-    monkeypatch.setattr(orchestrator, '_auto_complete_plan_if_needed_for_user_id', no_completion)
     monkeypatch.setattr(orchestrator, 'derive_current_mode', lambda *_: CurrentMode.ACTIVE)
     monkeypatch.setattr(orchestrator, 'build_user_context', AsyncMock(return_value={'current_mode': CurrentMode.ACTIVE.value}))
     monkeypatch.setattr(orchestrator, 'assistant_agent', AsyncMock(return_value={'reply_text': 'private generated reply'}))
     from app import privacy
-    monkeypatch.setattr(privacy,'pinned_notice',lambda *a,**k:None)
+    deployment = SimpleNamespace(id=12, delivery_enabled=True)
+    monkeypatch.setattr(privacy,'pinned_notice',lambda *a,**k:(deployment, SimpleNamespace(id=13)))
     response = await orchestrator.handle_incoming_message(77, 'hello')
     assert memory.messages == [(77, 'user', 'hello')]
     monkeypatch.setattr(access,'outbound_claim',lambda *a,**k:None)
     monkeypatch.setattr(telegram,'SessionLocal',lambda:pytest.fail('denied reply must not be stored'))
-    message=SimpleNamespace(answer=AsyncMock())
+    message=SimpleNamespace(chat=SimpleNamespace(id=77), answer=AsyncMock())
     await telegram._send_agent_response(message,77,response)
     message.answer.assert_awaited_once_with('Доступ зараз недоступний.')
     assert memory.messages == [(77, 'user', 'hello')]
 
 
 async def test_assistant_memory_records_only_confirmed_telegram_reply(monkeypatch):
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
     from app import telegram
     class Memory:
         def __init__(self): self.messages = []
@@ -534,13 +533,14 @@ async def test_assistant_memory_records_only_confirmed_telegram_reply(monkeypatc
     memory = Memory()
     monkeypatch.setattr(telegram, 'session_memory', memory)
     monkeypatch.setattr(access, 'outbound_claim', lambda *a, **k: access.now_utc())
-    monkeypatch.setattr(access,'require_access',lambda *a,**k:None)
     stored = []
-    class DB:
-        def add(self, row): stored.append(row)
-        def commit(self): pass
-    monkeypatch.setattr(telegram, 'SessionLocal', lambda: nullcontext(DB()))
-    message = SimpleNamespace(answer=AsyncMock(side_effect=RuntimeError('telegram unavailable')))
+    db = Mock()
+    db.add.side_effect = stored.append
+    db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = (77,)
+    monkeypatch.setattr(telegram, 'SessionLocal', lambda: nullcontext(db))
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=77), answer=AsyncMock(side_effect=RuntimeError('telegram unavailable')),
+    )
     with pytest.raises(RuntimeError, match='telegram unavailable'):
         await telegram._send_agent_response(message, 77, {'reply_text': 'delivered reply'})
     assert memory.messages == [] and stored == []

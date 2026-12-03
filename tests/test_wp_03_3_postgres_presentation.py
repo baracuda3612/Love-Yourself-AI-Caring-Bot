@@ -154,7 +154,6 @@ async def test_coach_tool_rechecks_real_postgres_authority(db, monkeypatch, chan
 
     monkeypatch.setattr(orchestrator, 'SessionLocal', lambda: retained_session(db))
     monkeypatch.setattr(models, 'SessionLocal', lambda: retained_session(db))
-    monkeypatch.setattr(orchestrator, '_auto_complete_plan_if_needed_for_user_id', AsyncMock())
     monkeypatch.setattr(orchestrator, 'get_stm_history', AsyncMock(return_value=[]))
     memory = SimpleNamespace(
         append_message=AsyncMock(), get_pending_action=AsyncMock(return_value=pending),

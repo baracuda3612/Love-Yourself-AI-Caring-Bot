@@ -45,7 +45,6 @@ async def test_every_responses_entry_explicitly_disables_storage(monkeypatch):
 async def test_unacknowledged_turn_never_reaches_cache_context_or_provider(monkeypatch):
     memory=SimpleNamespace(append_message=AsyncMock())
     monkeypatch.setattr(orchestrator,'session_memory',memory)
-    monkeypatch.setattr(orchestrator,'_auto_complete_plan_if_needed_for_user_id',AsyncMock())
     monkeypatch.setattr(orchestrator,'SessionLocal',lambda:nullcontext(object()))
     def deny(*a,**k):raise privacy.NoticeRequired()
     monkeypatch.setattr(privacy,'pinned_notice',deny)
@@ -60,10 +59,11 @@ async def test_unacknowledged_turn_never_reaches_cache_context_or_provider(monke
 async def test_unacknowledged_telegram_text_is_not_persisted(monkeypatch):
     class DB:
         def add(self,row):pytest.fail('unacknowledged freeform persisted')
+        def commit(self): pass
     monkeypatch.setattr(telegram,'SessionLocal',lambda:nullcontext(DB()))
-    monkeypatch.setattr(telegram,'_ensure_user',lambda *a:(SimpleNamespace(id=1),False))
+    monkeypatch.setattr(telegram,'_ensure_user',lambda *a,**k:(SimpleNamespace(id=1),None))
     def deny(*a,**k):raise privacy.NoticeRequired()
-    monkeypatch.setattr(privacy,'pinned_notice',deny)
+    monkeypatch.setattr(privacy,'notice_for_enrollment',deny)
     show=AsyncMock();monkeypatch.setattr(telegram,'_show_privacy',show)
     await telegram.on_text(SimpleNamespace(text='unsaved freeform',from_user=SimpleNamespace(id=1)))
     show.assert_awaited_once()

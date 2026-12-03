@@ -4,26 +4,34 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from functools import partial
 from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.dispatcher.flags import get_flag
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from sqlalchemy.dialects.postgresql import insert
+
+from app.coach_history import ImageReference, ReplyReference, read_image_reference
+from app.coach_images import IMAGE_MIME_TYPES, load_coach_image
 
 from app.config import settings
 from app.blocking_db import DBBusyError, run_db, schedule_effects_lane
 from app.db import AIPlan, AIPlanDay, AIPlanStep, ChatHistory, MenuInput, SessionLocal, User, UserEvent, UserProfile
 from app import menu_input, onboarding, user_menu
-from app.orchestrator import handle_incoming_message, session_memory
+from app.orchestrator import CoachIngressAccess, handle_incoming_message, session_memory
 from app.telemetry import log_user_event
 from app.step_action_ingress import PollingStepActions, track_step_action
 from app.telegram_polling import ActorFairDispatcher
 from app.lifecycle import (
+    CurrentMode,
     LifecycleEntitlementError,
     LifecycleOwnershipError,
     LifecycleTransitionError,
+    derive_current_mode,
     transition_owned_plan_step,
 )
 
@@ -125,22 +133,43 @@ async def _answer_stale_terminal_callback(
     return True
 
 
-def _ensure_user(db, tg_user) -> tuple[User, bool]:
+def _ensure_user(db, tg_user, *, commit=True):
     from app.access import AccessDenied, require_access
     user = db.query(User).filter(User.tg_id == tg_user.id).with_for_update().first()
     if user is None:
         raise AccessDenied()
-    require_access(db, user.id)
+    enrollment = require_access(db, user.id, locked_user=user)
     user.username = tg_user.username
     user.first_name = tg_user.first_name
-    db.commit()
-    return user, False
+    if commit:
+        db.commit()
+    return user, enrollment
 
 
-def _sanitize_message_text(text: Optional[str]) -> str:
-    if text and text.strip():
-        return text
-    return "..."
+_COACH_TELEGRAM_REPLY_LIMIT = 4000
+_coach_photo_slots = asyncio.Semaphore(4)
+_coach_send_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+
+def _coach_reply_parts(text: str | None) -> list[str]:
+    if not isinstance(text, str) or not text.strip():
+        return ["Не вдалося надіслати повну відповідь. Спробуй коротше сформулювати запит."]
+    parts = []
+    remaining = text.strip()
+    limit = _COACH_TELEGRAM_REPLY_LIMIT
+    while len(remaining.encode("utf-16-le")) > limit * 2:
+        # Use a UTF-16 budget so emoji are also safe at the transport boundary.
+        window = remaining[:limit].encode("utf-16-le")[:limit * 2].decode("utf-16-le", errors="ignore")
+        for separator in ("\n\n", "\n", ". ", "! ", "? ", " "):
+            split_at = window.rfind(separator, len(window) // 2)
+            if split_at != -1:
+                window = window[:split_at + len(separator)]
+                break
+        parts.append(window.rstrip())
+        remaining = remaining[len(window):].lstrip()
+    if remaining:
+        parts.append(remaining)
+    return parts
 
 
 @router.message(Command("start"))
@@ -278,6 +307,8 @@ class EnrollmentMiddleware(BaseMiddleware):
         actor = getattr(event, 'from_user', None)
         if not actor or not message or message.chat.type != 'private' or message.chat.id != actor.id:
             return
+        if get_flag(data, "checks_enrollment_in_handler"):
+            return await handler(event, data)
         if isinstance(event, Message) and event.text in user_menu.MENU_TEXTS:
             return await handler(event, data)
         if isinstance(event, CallbackQuery) and (event.data or "").startswith("menu:"):
@@ -307,7 +338,7 @@ def _require_enrollment(tg_id):
 _actor_ingress = ActorIngressMiddleware()
 router.message.outer_middleware(_actor_ingress)
 router.callback_query.outer_middleware(_actor_ingress)
-router.message.outer_middleware(EnrollmentMiddleware())
+router.message.middleware(EnrollmentMiddleware())
 router.callback_query.outer_middleware(EnrollmentMiddleware())
 
 
@@ -865,19 +896,57 @@ async def _reconcile_menu_schedule(result):
     return hint
 
 
-def _commit_text_ingress(message, text):
-    from app.privacy import pinned_notice, NoticeRequired
+def _record_coach_message(db, user_id, message, text, *, image_file_id=None, image_origin_id=None):
+    if text or image_file_id:
+        db.execute(insert(ChatHistory).values(
+            user_id=user_id, role="user", text=text,
+            telegram_chat_id=message.chat.id, telegram_message_id=message.message_id,
+            telegram_image_file_id=image_file_id,
+            telegram_image_origin_id=image_origin_id,
+        ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message"))
+    log_user_event(
+        db,
+        user_id=user_id,
+        event_type="user_message",
+        event_source="telegram",
+        source_operation_id=f"telegram:message:{message.chat.id}:{message.message_id}",
+        context={"message_length": len(text)},
+    )
+
+
+def _telegram_reply_reference(message) -> ReplyReference | None:
+    reply = getattr(message, "reply_to_message", None)
+    if isinstance(reply, Message) and reply.chat.id == message.chat.id:
+        return ReplyReference(reply.chat.id, reply.message_id)
+    if reply is not None or getattr(message, "external_reply", None) is not None:
+        return ReplyReference(None, None)
+    return None
+
+
+def _commit_text_ingress(message, text, *, image_file_id=None):
+    from app.privacy import notice_for_enrollment, NoticeRequired
     from app.plan_drafts.plan_builder_v5 import NoCandidatesError
     from app.plan_finalization import FinalizationError
 
     with SessionLocal() as db:
-        user, _ = _ensure_user(db, message.from_user)
+        user, enrollment = _ensure_user(db, message.from_user, commit=False)
         user_id = user.id
         try:
-            _, notice = pinned_notice(db, user_id, acknowledged=True)
+            deployment, notice = notice_for_enrollment(db, user_id, enrollment, acknowledged=True)
         except NoticeRequired:
-            return user_id, None, None, True
+            db.commit()
+            return user_id, None, None, True, None, None
+        ingress_access = CoachIngressAccess(user_id, deployment.id, notice.id, deployment.delivery_enabled)
+        if image_file_id:
+            # A caption belongs to the Coach turn, never to an open menu field.
+            if derive_current_mode(db, user_id) is not CurrentMode.ONBOARDING:
+                _record_coach_message(db, user_id, message, text, image_file_id=image_file_id)
+            else:
+                ingress_access = None
+            db.commit()
+            return user_id, None, None, False, ImageReference(message.message_id, image_file_id), ingress_access
         screen = None
+        image = None
         setup_row = user.onboarding_progress
         setup_duplicate = setup_row is not None and message.message_id <= setup_row.last_text_message_id
         try:
@@ -897,28 +966,37 @@ def _commit_text_ingress(message, text):
                 screen = onboarding.handle_text(user, progress, text)
                 progress.last_text_message_id = message.message_id
             else:
-                db.add(ChatHistory(user_id=user_id, role="user", text=text))
-                log_user_event(
-                    db,
-                    user_id=user_id,
-                    event_type="user_message",
-                    event_source="telegram",
-                    source_operation_id=(f"telegram:message:{message.chat.id}:{message.message_id}"),
-                    context={"message_length": len(text)},
-                )
+                if message.chat.type == "private" and message.chat.id == user.tg_id:
+                    image = read_image_reference(db, user, message.message_id, _telegram_reply_reference(message))
+                _record_coach_message(db, user_id, message, text, image_origin_id=image.message_id if image else None)
         db.commit()
-        return user_id, submitted, screen, False
+        return user_id, submitted, screen, False, image, ingress_access
 
 
-@router.message(F.text)
+@router.message(F.text, flags={"checks_enrollment_in_handler": True})
+@router.message(F.photo, flags={"checks_enrollment_in_handler": True})
+@router.message(F.document.mime_type.in_(IMAGE_MIME_TYPES), flags={"checks_enrollment_in_handler": True})
 async def on_text(message: Message, release_ingress=None):
-    from app.privacy import NoticeRequired
     from app.access import AccessDenied
 
-    text = message.text or ""
-    user_id = None
+    attachment = None
+    if not message.text:
+        photos = getattr(message, "photo", None)
+        document = getattr(message, "document", None)
+        if photos:
+            attachment = photos[-1]
+        elif document and document.mime_type in IMAGE_MIME_TYPES:
+            attachment = document
+    if attachment is not None and (
+        message.chat.type != "private" or not message.from_user or message.from_user.id != message.chat.id
+    ):
+        return
+    text = (message.caption if attachment is not None else message.text) or ""
+    ingress_kwargs = {"image_file_id": attachment.file_id} if attachment is not None else {}
     try:
-        user_id, submitted, screen, notice_required = await run_db(_commit_text_ingress, message, text)
+        user_id, submitted, screen, notice_required, image, ingress_access = await run_db(
+            _commit_text_ingress, message, text, **ingress_kwargs,
+        )
     except AccessDenied:
         await message.answer("Доступ зараз недоступний.")
         return
@@ -945,10 +1023,27 @@ async def on_text(message: Message, release_ingress=None):
         await _send_setup_screen(message, user_id, screen)
         return
 
-    response = await handle_incoming_message(user_id, text)
+    reference = _telegram_reply_reference(message)
+    coach_kwargs = {"ingress_access": ingress_access}
+    if reference is not None:
+        coach_kwargs["reply_reference"] = reference
+    if image is None:
+        response = await handle_incoming_message(user_id, text, **coach_kwargs)
+    else:
+        if _coach_photo_slots.locked():
+            await message.answer("Зараз Coach обробляє багато фото. Спробуй ще раз за кілька секунд.")
+            return
+        coach_kwargs["load_image"] = partial(
+            load_coach_image, message.bot, image.file_id, file_size=attachment.file_size if attachment else None,
+        )
+        async with _coach_photo_slots:
+            response = await handle_incoming_message(user_id, text, **coach_kwargs)
     if not isinstance(response, dict) or "reply_text" not in response:
         raise RuntimeError("handle_incoming_message response must include reply_text")
-    await _send_agent_response(message, user_id, response)
+    if image is None:
+        await _send_agent_response(message, user_id, response)
+    else:
+        await _send_agent_response(message, user_id, response, plain_text=True, image_origin_id=image.message_id)
 
 async def _send_setup_screen(message, user_id, screen):
     from app.access import outbound_claim
@@ -1106,9 +1201,18 @@ async def _handle_step_action(callback_query: CallbackQuery, target: str, receiv
         logger.exception("Exercise action failed step=%s", step_id)
         await callback_query.answer("Не вдалося зберегти дію. Спробуй ще раз")
         return
-    await callback_query.answer(_STEP_REPLIES[transition.status])
     from app.scheduler import request_plan_completion
-    await asyncio.to_thread(request_plan_completion, transition.user_id, transition.plan_id)
+
+    async def acknowledge_action():
+        try:
+            await callback_query.answer(_STEP_REPLIES[transition.status])
+        except TelegramAPIError:
+            logger.warning("Exercise callback acknowledgement failed step=%s", step_id)
+
+    await asyncio.gather(
+        acknowledge_action(),
+        asyncio.to_thread(request_plan_completion, transition.user_id, transition.plan_id),
+    )
     await _project_step_status(step_id)
 
 
@@ -1155,26 +1259,53 @@ async def handle_task_feedback(callback_query: CallbackQuery):
     await _project_step_status(step_id)
 
 
-async def _send_agent_response(message: Message, user_id: int, response: dict) -> None:
+async def _send_agent_response(
+    message: Message, user_id: int, response: dict, *, plain_text=False, image_origin_id=None,
+) -> None:
     from app.access import outbound_claim
-    if await run_db(outbound_claim, user_id) is None:
-        await message.answer("Доступ зараз недоступний.")
-        return
-    reply_text = _sanitize_message_text(response.get("reply_text"))
-    await message.answer(reply_text)
-    def save_reply():
+
+    def save_reply(reply_text, sent_message):
+        sent_chat_id = getattr(getattr(sent_message, "chat", None), "id", None)
+        sent_message_id = getattr(sent_message, "message_id", None)
+        confirmed_identity = (
+            isinstance(sent_message_id, int) and sent_message_id > 0
+            and isinstance(sent_chat_id, int)
+            and sent_chat_id == getattr(getattr(message, "chat", None), "id", None)
+        )
         with SessionLocal() as db:
-            from app.access import AccessDenied, require_access
-            try:
-                require_access(db, user_id)
-            except AccessDenied:
+            # Share the account row lock used by erasure.
+            owner = (
+                db.query(User.id).filter(User.id == user_id, User.is_active.is_(True)).with_for_update().first()
+            )
+            if owner is None:
                 return False
-            db.add(ChatHistory(user_id=user_id, role="assistant", text=reply_text))
+            db.add(ChatHistory(
+                user_id=user_id, role="assistant", text=reply_text,
+                telegram_chat_id=sent_chat_id if confirmed_identity else None,
+                telegram_message_id=sent_message_id if confirmed_identity else None,
+                telegram_image_origin_id=image_origin_id if confirmed_identity else None,
+            ))
             db.commit()
         return True
 
-    if await run_db(save_reply):
-        await session_memory.append_message(user_id, "assistant", reply_text)
+    parts = _coach_reply_parts(response.get("reply_text"))
+    # A split can cross a markup delimiter. Deliver split replies as plain text.
+    send_options = {"parse_mode": None} if plain_text or len(parts) > 1 else {}
+    chat_id = message.chat.id
+    send_lock = _coach_send_locks.get(chat_id)
+    if send_lock is None:
+        send_lock = asyncio.Lock()
+        _coach_send_locks[chat_id] = send_lock
+    # The single polling writer groups only Coach sends in this chat.
+    async with send_lock:
+        if await run_db(outbound_claim, user_id) is None:
+            await message.answer("Доступ зараз недоступний.")
+            return
+        for part in parts:
+            sent_message = await message.answer(part, **send_options)
+            if not await run_db(save_reply, part, sent_message):
+                return
+            await session_memory.append_message(user_id, "assistant", part)
 
 
 __all__ = ["bot", "dp", "router"]

@@ -23,7 +23,7 @@ from sqlalchemy.orm import sessionmaker
 from scripts.inspect_database_schema import inspect_database
 
 
-EXPECTED_REVISION = "20261119_schedule_reconcile"
+EXPECTED_REVISION = "20261202_coach_media"
 EXPECTED_APPLICATION_TABLES = {
     "access_proofs",
     "access_admin_operations",

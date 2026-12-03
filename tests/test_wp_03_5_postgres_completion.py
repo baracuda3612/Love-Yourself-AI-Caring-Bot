@@ -129,7 +129,7 @@ def test_status_tool_uses_operator_delivery_control(db, monkeypatch):
     def retained():
         yield db
     monkeypatch.setattr(database, 'SessionLocal', retained)
-    result = tools.get_plan_status(user.id, authorize=lambda _db: None)
+    result = tools.get_plan_status(user.id, authorize=lambda db: privacy.read_pinned_notice(db, user.id)[1])
     assert result['delivery_enabled'] is False
     assert 'доставка вправ вимкнена оператором' in orchestrator._format_plan_status(result)
 

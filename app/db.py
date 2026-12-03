@@ -56,7 +56,7 @@ ReceiptSessionLocal = sessionmaker(bind=receipt_engine, autoflush=False, expire_
 Base = declarative_base()
 logger = logging.getLogger(__name__)
 
-EXPECTED_ALEMBIC_REVISION = "20261119_schedule_reconcile"
+EXPECTED_ALEMBIC_REVISION = "20261202_coach_media"
 
 
 class SchemaVersionError(RuntimeError):
@@ -207,12 +207,19 @@ class ChatHistory(Base):
 
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    telegram_chat_id = Column(BigInteger, nullable=True)
+    telegram_message_id = Column(BigInteger, nullable=True)
+    telegram_image_file_id = Column(Text, nullable=True)
+    telegram_image_origin_id = Column(BigInteger, nullable=True)
     role = Column(Text, nullable=False)
     text = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     expires_at = Column(DateTime(timezone=True), server_default=sql_text("now() + interval '90 days'"), nullable=False)
 
     __table_args__ = (
+        UniqueConstraint(
+            "user_id", "telegram_chat_id", "telegram_message_id", name="uq_chat_history_telegram_message",
+        ),
         Index("ix_chat_history_user_recent", "user_id", sql_text("created_at DESC"), sql_text("id DESC")),
         Index("ix_chat_history_retention", "expires_at", "id"),
         CheckConstraint("role in ('user','assistant')", name="ck_chat_history_role"),
@@ -456,6 +463,10 @@ class PlanLifecycleOperation(Base):
 
     __tablename__ = "plan_lifecycle_operations"
     __table_args__ = (
+        Index("ix_lifecycle_confirmed_delivery_date", "user_id", "created_at", "plan_step_id",
+              postgresql_where=text("operation = 'step_delivered' AND result_status = 'delivered'")),
+        Index("ix_lifecycle_confirmed_delivery_step", "user_id", "plan_step_id", "plan_id",
+              postgresql_where=text("operation = 'step_delivered' AND result_status = 'delivered'")),
         UniqueConstraint(
             "user_id", "source_operation_id", name="uq_plan_lifecycle_operation_source"
         ),
@@ -979,6 +990,10 @@ class ExerciseDelivery(Base):
     """Scheduled attempt facts; step lifecycle stays in AIPlanStep."""
     __tablename__ = "exercise_deliveries"
     __table_args__ = (
+        Index("ix_exercise_delivery_confirmed_chat_date", "chat_id", "confirmed_at",
+              postgresql_where=text("state = 'delivered'")),
+        Index("ix_exercise_delivery_confirmed_chat_message", "chat_id", "message_id",
+              postgresql_where=text("state = 'delivered'")),
         UniqueConstraint("source_operation_id", "attempt", name="uq_exercise_delivery_attempt"),
         CheckConstraint("attempt BETWEEN 1 AND 3", name="ck_exercise_delivery_attempt"),
         CheckConstraint("state IN ('in_flight','uncertain','delivered','retryable','terminal_failure')", name="ck_exercise_delivery_state"),
@@ -1032,6 +1047,10 @@ class PlanCompletion(Base):
     """One durable closing obligation and continuation identity per source plan."""
     __tablename__ = "plan_completions"
     __table_args__ = (
+        Index("ix_plan_completion_chat_message", "chat_id", "message_id",
+              postgresql_where=text("sent_at IS NOT NULL")),
+        Index("ix_plan_completion_chat_release", "chat_id", "release_message_id",
+              postgresql_where=text("released_at IS NOT NULL")),
         UniqueConstraint("successor_plan_id", name="uq_plan_completion_successor"),
         CheckConstraint("plan_id <> successor_plan_id", name="ck_plan_completion_distinct"),
         CheckConstraint("state IN ('pending','in_flight','uncertain','sent','failed','release_in_flight','release_uncertain','released','sent_held')", name="ck_plan_completion_state"),

@@ -1694,12 +1694,6 @@ def enable_completion_recovery():
                 max_instances=1, coalesce=True, misfire_grace_time=None)
 
 
-def flag_completion_recovery():
-    global _completion_source_failure
-    _completion_source_failure = True
-    enable_completion_recovery()
-
-
 def request_plan_completion(user_id, plan_id):
     """Post-commit action/expiry entrance; failures retain terminal source facts."""
     global _completion_source_failure
