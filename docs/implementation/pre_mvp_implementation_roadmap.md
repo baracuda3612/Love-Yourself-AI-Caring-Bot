@@ -1544,6 +1544,14 @@ not started; this is a release integration requirement, not completed behavior.
 * conditional on-demand completed count only when greater than zero;
 * count-only total, no shared adherence percentage;
 * next delivery/continuation facts from authoritative lifecycle;
+* own the product decision on cycle-summary timing. Give the automatic
+  summary its own delivery window before the first exercise of the next
+  cycle. Decide the minimum gap, acceptable local hours, whether weekends
+  and other non-working days are eligible, and what to do when an early
+  exercise or a late retry leaves no suitable window. Consider weekend
+  delivery and on-demand access as options. Finalize the rule in WP-07.4
+  and apply it to the WP-03.5 reporting path. The successor follows the
+  participant's exercise schedule regardless of summary delivery;
 * delivery durability/idempotency and retirement of obsolete evaluative HTML
   path, CTA, streak, persona, adaptation, and long-lived bearer link.
 
