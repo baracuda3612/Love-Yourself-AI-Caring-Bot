@@ -65,7 +65,8 @@ async def test_unacknowledged_telegram_text_is_not_persisted(monkeypatch):
     def deny(*a,**k):raise privacy.NoticeRequired()
     monkeypatch.setattr(privacy,'notice_for_enrollment',deny)
     show=AsyncMock();monkeypatch.setattr(telegram,'_show_privacy',show)
-    await telegram.on_text(SimpleNamespace(text='unsaved freeform',from_user=SimpleNamespace(id=1)))
+    await telegram.on_text(SimpleNamespace(text='unsaved freeform', from_user=SimpleNamespace(id=1),
+                                           chat=SimpleNamespace(type='private', id=1)))
     show.assert_awaited_once()
 
 

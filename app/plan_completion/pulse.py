@@ -71,8 +71,8 @@ def _resolve_persona(user: User) -> str:
     profile = getattr(user, "profile", None)
     if isinstance(profile, dict):
         return profile.get("persona", "empath")
-    coach_persona = getattr(profile, "coach_persona", None) if profile else None
-    return coach_persona or "empath"
+    assistant_persona = getattr(profile, "assistant_persona", None) if profile else None
+    return assistant_persona or "empath"
 
 
 def build_pulse_data(plan_id: int, db: Session) -> PulseData:

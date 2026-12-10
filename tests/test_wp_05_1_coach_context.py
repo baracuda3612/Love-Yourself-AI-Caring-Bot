@@ -54,7 +54,7 @@ def chat(monkeypatch, coach_db):
             raise access.AccessDenied()
         if live.notice is None:
             raise privacy.NoticeRequired()
-        return SimpleNamespace(id=12, delivery_enabled=live.delivery_enabled), SimpleNamespace(id=live.notice)
+        return SimpleNamespace(id=12, delivery_enabled=live.delivery_enabled, assistant_enabled=True), SimpleNamespace(id=live.notice)
 
     monkeypatch.setattr(privacy, 'pinned_notice', pinned_notice)
     def read_pinned_notice(session, user_id):

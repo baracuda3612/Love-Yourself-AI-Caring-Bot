@@ -970,12 +970,12 @@ def send_daily_pulse():
                         if not user or not user.profile:
                             return
                         tg_id = user.tg_id
-                        persona = user.profile.coach_persona
+                        persona = user.profile.assistant_persona
                         sent_indices = list(user.profile.pulse_sent_indices or [])
 
                     # Lightweight proxy — no ORM, no session
                     class _ProfileProxy:
-                        coach_persona = persona
+                        assistant_persona = persona
                         pulse_sent_indices = sent_indices
 
                     # Phase 2: LLM call — outside DB session

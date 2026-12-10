@@ -186,7 +186,7 @@ def inventory(monkeypatch):
 def test_silent_send_claims_current_delivery_access_and_attributes_at_claim(monkeypatch, allowed):
     from app import scheduler
     now = access.now_utc()
-    user = SimpleNamespace(id=77, tg_id=123, first_name='Member', profile=SimpleNamespace(coach_persona='empath'))
+    user = SimpleNamespace(id=77, tg_id=123, first_name='Member', profile=SimpleNamespace(assistant_persona='empath'))
     last_event = SimpleNamespace(occurred_at=now - timedelta(days=3))
     class Query:
         def __init__(self, value): self.value = value
@@ -233,7 +233,7 @@ def test_silent_send_claims_current_delivery_access_and_attributes_at_claim(monk
 def test_queued_silent_reminder_rechecks_after_access_is_revoked(monkeypatch):
     from app import scheduler
     now = access.now_utc()
-    user = SimpleNamespace(id=77, tg_id=123, first_name='Member', profile=SimpleNamespace(coach_persona='empath'))
+    user = SimpleNamespace(id=77, tg_id=123, first_name='Member', profile=SimpleNamespace(assistant_persona='empath'))
     last_event = SimpleNamespace(occurred_at=now - timedelta(days=3))
     class Query:
         def __init__(self, value): self.value = value
@@ -277,7 +277,7 @@ def test_queued_silent_reminder_rechecks_after_access_is_revoked(monkeypatch):
 def test_silent_timeout_keeps_confirmed_receipt_or_unknown_attempt_fence(monkeypatch, confirmed):
     from app import scheduler
     now = access.now_utc()
-    user = SimpleNamespace(id=77, tg_id=123, first_name='Member', profile=SimpleNamespace(coach_persona='empath'))
+    user = SimpleNamespace(id=77, tg_id=123, first_name='Member', profile=SimpleNamespace(assistant_persona='empath'))
     last_event = SimpleNamespace(occurred_at=now - timedelta(days=3))
     attempts, receipts, queued = [], [], []
     class Query:
@@ -511,7 +511,7 @@ async def test_revocation_during_coach_generation_denies_reply_and_history(monke
     monkeypatch.setattr(orchestrator, 'build_user_context', AsyncMock(return_value={'current_mode': CurrentMode.ACTIVE.value}))
     monkeypatch.setattr(orchestrator, 'assistant_agent', AsyncMock(return_value={'reply_text': 'private generated reply'}))
     from app import privacy
-    deployment = SimpleNamespace(id=12, delivery_enabled=True)
+    deployment = SimpleNamespace(id=12, delivery_enabled=True, assistant_enabled=True)
     monkeypatch.setattr(privacy,'pinned_notice',lambda *a,**k:(deployment, SimpleNamespace(id=13)))
     response = await orchestrator.handle_incoming_message(77, 'hello')
     assert memory.messages == [(77, 'user', 'hello')]
@@ -555,7 +555,7 @@ async def test_revocation_during_daily_pulse_generation_prevents_send(monkeypatc
     from contextlib import nullcontext
     from unittest.mock import AsyncMock
     from app import scheduler
-    profile=SimpleNamespace(coach_persona='empath',pulse_sent_indices=[])
+    profile=SimpleNamespace(assistant_persona='empath',pulse_sent_indices=[])
     user=SimpleNamespace(id=77,tg_id=123,profile=profile)
     class Query:
         def __init__(self,value):self.value=value

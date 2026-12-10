@@ -76,7 +76,7 @@ def read_pinned_notice(db, user_id):
                 entitlement.deployment_id == deployment.id,
                 entitlement.granted_at <= now,
                 or_(entitlement.revoked_at.is_(None), entitlement.revoked_at > now),
-                deployment.environment == environment(),
+                deployment.environment == environment(), deployment.assistant_enabled.is_(True),
                 or_(deployment.starts_at.is_(None), deployment.starts_at <= now),
                 or_(deployment.ends_at.is_(None), deployment.ends_at > now))
         .one_or_none())
@@ -223,13 +223,17 @@ def export_request(db, request_id):
                 models.ChatHistory.user_id == user_id, models.ChatHistory.expires_at > now,
                 models.ChatHistory.created_at > now-RETENTION)
             predicate = predicate & (models.FeedbackEvent.created_at > now-RETENTION) & (
-                models.FeedbackEvent.coach_message_id.is_(None) | models.FeedbackEvent.coach_message_id.in_(retained_ids)) & (
+                models.FeedbackEvent.assistant_message_id.is_(None) | models.FeedbackEvent.assistant_message_id.in_(retained_ids)) & (
                 models.FeedbackEvent.source_message_id.is_(None) | models.FeedbackEvent.source_message_id.in_(retained_ids))
         rows = _rows(db, model, predicate)
         data[model.__tablename__] = rows
     data['chat_history'] = _rows(db, models.ChatHistory,
         (models.ChatHistory.user_id == user_id) & (models.ChatHistory.expires_at > now)
         & (models.ChatHistory.created_at > now-RETENTION))
+    retained_turns = (models.AssistantTurn.user_id == user_id) & (models.AssistantTurn.received_at > now - RETENTION)
+    data['assistant_turns'] = _rows(db, models.AssistantTurn, retained_turns)
+    data['assistant_model_calls'] = _rows(db, models.AssistantModelCall, models.AssistantModelCall.turn_id.in_(
+        select(models.AssistantTurn.id).where(retained_turns)))
     data['ai_plan_days'] = _rows(db, models.AIPlanDay, models.AIPlanDay.plan_id.in_(plan_ids))
     data['ai_plan_steps'] = _rows(db, models.AIPlanStep, models.AIPlanStep.day_id.in_(day_ids))
     step_ids = select(models.AIPlanStep.id).where(models.AIPlanStep.day_id.in_(day_ids))
@@ -319,7 +323,7 @@ def purge_retained_data(db, *, batch_size=500, now=None):
         models.ChatHistory.expires_at <= now)
         .order_by(models.ChatHistory.expires_at, models.ChatHistory.id).limit(batch_size).with_for_update(skip_locked=True).all()]
     # Feedback owns an exact source; remove its content with the expired source.
-    db.query(models.FeedbackEvent).filter(or_(models.FeedbackEvent.coach_message_id.in_(ids),
+    db.query(models.FeedbackEvent).filter(or_(models.FeedbackEvent.assistant_message_id.in_(ids),
         models.FeedbackEvent.source_message_id.in_(ids))).delete(synchronize_session=False)
     if ids:
         db.query(models.ChatHistory).filter(models.ChatHistory.id.in_(ids)).delete(synchronize_session=False)
@@ -327,7 +331,12 @@ def purge_retained_data(db, *, batch_size=500, now=None):
     db.query(models.FeedbackEvent).filter(models.FeedbackEvent.id.in_(feedback_ids)).delete(synchronize_session=False)
     receipt_ids = db.query(models.PrivacyRequest.id).filter(models.PrivacyRequest.state == 'completed', models.PrivacyRequest.expires_at <= now).limit(batch_size)
     db.query(models.PrivacyRequest).filter(models.PrivacyRequest.id.in_(receipt_ids)).delete(synchronize_session=False)
-    return len(ids)
+    turns = [row[0] for row in db.query(models.AssistantTurn.id).filter(
+        models.AssistantTurn.received_at <= now - RETENTION,
+    ).order_by(models.AssistantTurn.received_at, models.AssistantTurn.id).limit(batch_size).with_for_update(skip_locked=True).all()]
+    if turns:
+        db.query(models.AssistantTurn).filter(models.AssistantTurn.id.in_(turns)).delete(synchronize_session=False)
+    return max(len(ids), len(turns))
 
 
 def begin_account_deletion(db, request_id):
@@ -455,6 +464,7 @@ def _erase_personal_rows(db, user_id):
         (models.OnboardingProgress, models.OnboardingProgress.user_id == user_id),
         (models.UserProfile, models.UserProfile.user_id == user_id),
         (models.ChatHistory, models.ChatHistory.user_id == user_id),
+        (models.AssistantTurn, models.AssistantTurn.user_id == user_id),
         (models.DeploymentEnrollment, models.DeploymentEnrollment.user_id == user_id),
     ):
         db.execute(model.__table__.delete().where(predicate))

@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import Counter, deque
+from datetime import datetime, timezone
+from time import monotonic
 
 from aiogram import Dispatcher
 from aiogram.dispatcher.dispatcher import DEFAULT_BACKOFF_CONFIG
@@ -30,28 +32,32 @@ class ActorFairDispatcher(Dispatcher):
         space = asyncio.Event()
         stopped = False
         last_seen = None
+        arrival = None
 
         async def before_next_batch(make_request, request_bot, method):
-            if not isinstance(method, GetUpdates) or last_seen is None:
+            nonlocal arrival
+            if not isinstance(method, GetUpdates):
                 return await make_request(request_bot, method)
-            if pending:
-                # An unconfirmed prefix makes getUpdates return immediately.
-                # Pace repeated reads while allowing new actors into the batch.
-                await asyncio.sleep(0.25)
-            # Telegram acknowledges updates below the requested offset.
-            # Never acknowledge an update that is still waiting for a slot.
-            method.offset = pending[0][1].update_id if pending else last_seen + 1
+            if last_seen is not None:
+                if pending:
+                    # An unconfirmed prefix makes getUpdates return immediately.
+                    # Pace repeated reads while allowing new actors into the batch.
+                    await asyncio.sleep(0.25)
+                # Telegram acknowledges updates below the requested offset.
+                # Never acknowledge an update that is still waiting for a slot.
+                method.offset = pending[0][1].update_id if pending else last_seen + 1
             result = await make_request(request_bot, method)
-            return [update for update in result if update.update_id > last_seen]
+            arrival = (datetime.now(timezone.utc), monotonic())
+            return result if last_seen is None else [update for update in result if update.update_id > last_seen]
 
         def start_ready():
             for _ in range(len(pending)):
-                actor_id, update = pending.popleft()
+                actor_id, update, received = pending.popleft()
                 # A Coach turn can release ordered ingress before its reply.
                 # Allow the next action while bounding in-flight work per actor.
                 if (len(running) >= tasks_concurrency_limit or actor_id in actor_slots
                         or active_by_actor[actor_id] >= 2):
-                    pending.append((actor_id, update))
+                    pending.append((actor_id, update, received))
                     continue
                 token = object()
                 if actor_id is not None:
@@ -59,7 +65,11 @@ class ActorFairDispatcher(Dispatcher):
                     actor_slots[actor_id] = token
                 task = asyncio.create_task(self._process_update(
                     bot=bot, update=update, **kwargs,
+                    polling_arrival=received,
                     release_polling_actor=lambda actor=actor_id, slot=token: release_actor(actor, slot),
+                    release_polling_slot=lambda actor=actor_id, slot=token: release_slot(
+                        asyncio.current_task(), actor, slot,
+                    ),
                 ))
                 running.add(task)
                 self._handle_update_tasks.add(task)
@@ -72,14 +82,19 @@ class ActorFairDispatcher(Dispatcher):
                 start_ready()
             space.set()
 
-        def finished(task, actor_id, token):
-            running.discard(task)
-            self._handle_update_tasks.discard(task)
+        def release_slot(task, actor_id, token):
+            if task not in running:
+                return
+            running.remove(task)
             if actor_id is not None:
                 active_by_actor[actor_id] -= 1
                 if not active_by_actor[actor_id]:
                     del active_by_actor[actor_id]
             release_actor(actor_id, token)
+
+        def finished(task, actor_id, token):
+            self._handle_update_tasks.discard(task)
+            release_slot(task, actor_id, token)
 
         bot.session.middleware.register(before_next_batch)
         try:
@@ -93,7 +108,7 @@ class ActorFairDispatcher(Dispatcher):
                     await space.wait()
                 event = update.callback_query or update.message
                 actor_id = event.from_user.id if event and event.from_user else None
-                pending.append((actor_id, update))
+                pending.append((actor_id, update, arrival))
                 last_seen = update.update_id
                 start_ready()
         finally:

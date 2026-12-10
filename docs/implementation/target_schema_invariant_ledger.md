@@ -146,7 +146,7 @@ Legacy enum families are not reused just because they already exist.
 | `deployment_environment` | `testnet`, `production` | WP-01.4 |
 | `deployment_timezone_mode` | `single`, `distributed` | WP-01.4 |
 | `roster_import_mode` | `full_snapshot`, `delta` | WP-01.4 |
-| `feedback_source` | `exercise_efficacy`, `coach_quality`, `product_feedback` | WP-01.4 |
+| `feedback_source` | `exercise_efficacy`, `assistant_quality`, `product_feedback` | WP-01.4 |
 | `feedback_category` | `bug`, `confusion`, `feature_request`, `content`, `coach`, `other` | WP-01.4 |
 | `report_grant_purpose` | `completion_report`, `pulse_report` | WP-01.4 |
 | `event_kind` | `user_behavior`, `operational`, `access_control` | WP-01.4 |
@@ -174,7 +174,7 @@ change.
 | `ux_privacy_notice_versions_one_current` | Unique constant/current marker where `is_current`. | WP-04.2 |
 | `ux_feedback_exercise_plan_step` | Unique `(user_id, plan_step_id)` where `source='exercise_efficacy' AND plan_step_id IS NOT NULL`. | WP-03.4 |
 | `ux_feedback_exercise_on_demand` | Unique `(user_id, on_demand_request_id)` where `source='exercise_efficacy' AND on_demand_request_id IS NOT NULL`. | WP-06.1 |
-| `ux_feedback_coach_message` | Unique `(user_id, coach_message_id)` where `source='coach_quality'`. | WP-05.2 |
+| `ux_feedback_assistant_message` | Unique `(user_id, assistant_message_id)` where `source='assistant_quality'`. | WP-05.2 |
 | `ux_on_demand_exercise_requests_one_open` | Unique `on_demand_exercise_requests(user_id)` where `status IN ('pending_delivery','delivered')`. | WP-06.1 |
 | `uq_on_demand_exercise_requests_source_operation` | Unique `on_demand_exercise_requests(source_operation_id)`. | WP-06.1 |
 | `ux_exercise_deliveries_one_sent` | Unique source occurrence where delivery state is successful; retries remain separate attempts. | WP-03.4/WP-06.2 |

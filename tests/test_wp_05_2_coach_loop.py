@@ -149,7 +149,7 @@ async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome
             await telegram._send_agent_response(message, 1, response)
     else:
         await telegram._send_agent_response(message, 1, response)
-    claim.assert_called_once_with(1)
+    claim.assert_called_once_with(1, assistant=True)
     require_access.assert_not_called()
     assert answer.await_count == (1 if outcome == "account_deleted" else 2)
     expected = {

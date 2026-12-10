@@ -1337,8 +1337,8 @@ messages into Coach text input and return a text reply.
 
 ### WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
 
-**Status:** `NOT STARTED`. WP-05.2 is merged. The WP-04.2 and DG-04
-prerequisites are listed in the [dependency table](#critical-package-dependency-register).
+**Status:** `IN PROGRESS`. WP-05.2 is merged. The founder resolved DG-04 on
+2026-12-03. [WP-05.3 contract](work_packages/WP-05.3_start_message.md).
 
 **Scope**
 
@@ -1367,9 +1367,11 @@ prerequisites are listed in the [dependency table](#critical-package-dependency-
   Report observed cache reads and writes where available, cost per call and
   per message, and the total. Verify that the founder view reconciles to
   recorded provider usage;
-* use the cost and latency rehearsal to compare the current model with the
-  first candidate, Sol 6. Keep the model and its supported settings in
-  configuration. Use the WP-05.4 regression suite for behavior comparison
+* the initial rehearsal compared the configured model with Sol 6. After
+  reviewing paired Coach answers, the founder approved GPT-6.1 Terra at low
+  reasoning effort with the shorter prompt and context for the first pilot
+  on 2026-12-10. Keep the model in configuration. Use the WP-05.4 suite for
+  behavior comparison
   and WP-09.3 for the release decision and rollback procedure.
 * one in-flight AI assistant worker per user and bounded admission. Preserve
   Telegram menu and exercise actions when Coach workers are full. Cover the
@@ -1380,10 +1382,17 @@ prerequisites are listed in the [dependency table](#critical-package-dependency-
   separately;
 * FD-17 flood limits, timeout, retry, global cost circuit breaker, and neutral
   refusal;
-* no visible user quota;
+* optional per-participant UTC-day Coach limit. For the first pilot, include
+  10 turns per participant for 100 participants and a separate daily
+  cost breaker. Menu and exercise controls remain available once the Coach
+  limit is reached. Paid credits, tenant-level budgets on a shared database,
+  and a multi-pilot operator dashboard are follow-up work;
 * security-safe logs and prompt/tool adversarial tests;
-* product-question escalation is either implemented with a real destination or
-  removed from AI assistant promises before beta.
+* DG-04. The assistant directs unanswered product questions to the existing
+  «Підтримка» menu. It makes no escalation promise. The founder deferred a
+  separate escalation channel on 2026-12-03.
+* founder-controlled assistant availability per deployment for groups with and
+  without the assistant. Existing deployments retain their current behavior.
 
 **Primary audit coverage:** `COACH-10`, `PRIV-03`, `SEC-04…06`, `UX-08`,
 `FD-17`.
@@ -1815,6 +1824,9 @@ privacy, support, measurement, or recovery.
 * replace the founder-authorized temporary policy reader asset
   `app/assets/privacy_policy_uk.md` at `/enroll/privacy-policy` with the final
   approved policy, keeping the enrollment link and bot policy consistent;
+* founder decision, 2026-12-10. Keep optional sharing of API inputs and outputs
+  with OpenAI disabled for the pilot project and verify that setting before
+  sending participant traffic;
 * organization/champion/support owner;
 * pilot start/end, observation window, renewal boundary, free/paid status and
   pricing basis without building speculative billing;
@@ -1907,7 +1919,7 @@ policy.
 | `DG-01` | WP-04.3 | Closed 2026-10-29: founder confirmed any valid `00:00`–`23:59`, individual choice with workday guidance; no company window/configuration for MVP | Shared clock validation; company-window hypothesis deferred |
 | `DG-02` | WP-03.1 | Cool-water medical review and asset approval | Exclude cool water from eligible content |
 | `DG-03` | WP-03.3 / WP-09.4 | Real-device preview choice, e.g. `Пауза` vs `Перерва` | Keep copy provisional and neutral |
-| `DG-04` | WP-05.3 | Real product-question escalation destination or removal of promise | Do not promise escalation |
+| `DG-04` | WP-05.3 | Resolved 2026-12-03. Remove promises of escalation. Use the existing «Підтримка» menu for participant-initiated contact. | Separate escalation deferred |
 | `DG-05` | WP-08.1 | Remove `MORNING` or retain one frozen guarded definition | Keep frozen; add no new behavior |
 | `DG-06` | WP-10.1 | First pilot pricing and unit of sale | Build no billing system |
 | `DG-07` | Gate G4 | Legal roles, notice, contract, cross-border, DPIA determination | No company production launch |
@@ -2060,8 +2072,8 @@ block exit gate passes.
 | Field | Value |
 |---|---|
 | Last completed package | [WP-05.2 — bounded tool-result loop](work_packages/WP-05.2_evidence.md#закриття-інтеграції), merged in PR #279. |
-| Next package | [WP-05.3 — failure, privacy, concurrency, and cost boundaries](#wp-053--add-failure-privacy-concurrency-and-cost-boundaries). `NOT STARTED`. B5 remains `IN PROGRESS`. |
-| Next action | After the documentation PR merges, synchronize `implementation/pre-mvp`. Begin WP-05.3 in a fresh session when assigned and record the DG-04 disposition. |
+| Active package | [WP-05.3 — failure, privacy, concurrency, and cost boundaries](#wp-053--add-failure-privacy-concurrency-and-cost-boundaries). `IN PROGRESS`. B5 remains `IN PROGRESS`. |
+| Next action | Complete WP-05.3 verification and record local, provider, and release evidence. DG-04 was resolved on 2026-12-03. |
 | Open release acceptance | Read [A43-01…06](work_packages/WP-04.3_acceptance_followups.md) when preparing WP-09.1, WP-09.3, WP-09.4, WP-10.1, WP-10.2 and WP-10.3. Carry each assigned scenario and its expected result and evidence into the owning WP plan. G1/G3/G4 and the applicable medical/device gates remain in force. |
 
 ### Private founder log

@@ -185,6 +185,11 @@ def test_retention_removes_feedback_copies_and_never_exports_expired_text(db):
     old=m.ChatHistory(user_id=user.id,role='user',text='expired-conversation',created_at=now-timedelta(days=91),expires_at=now-timedelta(days=1))
     current=m.ChatHistory(user_id=user.id,role='assistant',text='retained-conversation',created_at=now,expires_at=now+privacy.RETENTION)
     db.add_all([old,current]);db.flush()
+    old_turn = m.AssistantTurn(user_id=user.id, telegram_message_id=100, received_at=old.created_at, outcome="answered")
+    current_turn = m.AssistantTurn(user_id=user.id, telegram_message_id=101, received_at=now, outcome="answered")
+    db.add_all([old_turn, current_turn]); db.flush()
+    db.add_all([m.AssistantModelCall(turn_id=turn.id, attempt=1, requested_model="synthetic-model", outcome="completed")
+                for turn in (old_turn, current_turn)]); db.flush()
     db.add(m.FeedbackEvent(user_id=user.id,source='product_feedback',source_operation_id='source:feedback',source_message_id=old.id,value='submitted',category='other',extracted_text='expired-copy',context={}))
     db.flush()
     request=privacy.receive_request(db,tg_id=user.tg_id,kind='export',source_operation_id='source:export')
@@ -192,7 +197,11 @@ def test_retention_removes_feedback_copies_and_never_exports_expired_text(db):
     # Even before scheduled cleanup, an export cannot recover old source text.
     assert 'expired-conversation' not in json.dumps(exported,default=str)
     assert 'expired-copy' not in json.dumps(exported,default=str)
+    assert [turn["id"] for turn in exported["assistant_turns"]] == [current_turn.id]
+    assert [call["turn_id"] for call in exported["assistant_model_calls"]] == [current_turn.id]
     privacy.purge_retained_data(db,now=now)
+    assert db.get(m.AssistantModelCall, (old_turn.id, 1)) is None
+    assert db.get(m.AssistantModelCall, (current_turn.id, 1)) is not None
     assert db.query(m.FeedbackEvent).filter_by(user_id=user.id).count()==0
     assert [r['text'] for r in privacy.retained_messages(db,user.id,now=now)]==['retained-conversation']
 
