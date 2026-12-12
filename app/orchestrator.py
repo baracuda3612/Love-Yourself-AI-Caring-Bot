@@ -1217,19 +1217,6 @@ async def handle_incoming_message(
     if ingress_access.user_id != user_id:
         return _finalize_reply(_ACCESS_DENIED_REPLY)
 
-    if trace is not None:
-        from app.config import settings
-
-        try:
-            reservation = await run_db(assistant_metrics.reserve_provider_call, trace.session_factory,
-                                       trace.turn_id, settings.AI_ASSISTANT_MODEL)
-        except Exception as exc:
-            logger.warning("assistant_budget_unavailable type=%s", type(exc).__name__)
-            return _finalize_reply(_ASSISTANT_UNAVAILABLE, "budget_unavailable")
-        if reservation is None:
-            return _finalize_reply(_ASSISTANT_UNAVAILABLE, "cost_breaker")
-        trace.budget_day, trace.reserved_microusd = reservation
-
     image_data_url = None
     if load_image is not None:
         try:
@@ -1260,6 +1247,23 @@ async def handle_incoming_message(
     # Photo analysis does not authorize account or plan operations.
     offered_tools = assistant_tools(context_payload) if load_image is None else []
     image_kwargs = {"image_data_url": image_data_url} if image_data_url is not None else {}
+    if trace is not None:
+        # Mark the provider attempt only after slow input and context work.
+        # A crash before this boundary leaves no charge or reservation behind.
+        try:
+            reservation = await run_db(
+                assistant_metrics.reserve_provider_call, trace.session_factory,
+                trace.turn_id, settings.AI_ASSISTANT_MODEL, deployment_id=context_payload["access"][0],
+            )
+        except AccessDenied:
+            return _finalize_reply(_ACCESS_DENIED_REPLY)
+        except Exception as exc:
+            logger.warning("assistant_budget_unavailable type=%s", type(exc).__name__)
+            return _finalize_reply(_ASSISTANT_UNAVAILABLE, "budget_unavailable")
+        if reservation is None:
+            return _finalize_reply(_ASSISTANT_UNAVAILABLE, "cost_breaker")
+        trace.budget_day, trace.reserved_microusd = reservation
+
     try:
         worker_result = await assistant_agent(context_payload, available_tools=offered_tools, **image_kwargs)
     except Exception as exc:

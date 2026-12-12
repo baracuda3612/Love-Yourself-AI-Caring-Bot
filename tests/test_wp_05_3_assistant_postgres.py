@@ -4,7 +4,9 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from aiogram.types import Message, Update
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
@@ -109,6 +111,59 @@ async def test_operator_disable_stops_text_admitted_before_context_finished(conn
         assert session.query(db.AssistantModelCall).filter_by(turn_id=turn.id).count() == 0
         budget = session.get(db.AssistantBudgetDay, day)
         assert (budget.call_count, budget.committed_microusd) == before
+
+
+@pytest.mark.parametrize("provider_started", [False, True])
+async def test_interrupted_turn_is_not_replayed_and_only_provider_attempts_use_quota(
+    connect, monkeypatch, provider_started,
+):
+    with connect() as session:
+        user, _ = source_plan(session)
+        acknowledge(session, user)
+        actor, user_id = user.tg_id, user.id
+        session.commit()
+
+    monkeypatch.setattr(telegram.settings, "AI_ASSISTANT_DAILY_USER_CALL_LIMIT", 1)
+    model = provider(monkeypatch, lambda **_: text_response("Відповідь Coach"))
+    with monkeypatch.context() as crash:
+        # Model a process that disappears before its finally block can write.
+        crash.setattr(assistant_metrics, "persist_trace", lambda *_: None)
+        if provider_started:
+            crash.setattr(Message, "answer", AsyncMock(side_effect=asyncio.CancelledError))
+        else:
+            crash.setattr(orchestrator, "build_user_context", AsyncMock(side_effect=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            await send_update(actor, 1, "Перерване питання")
+
+    with connect() as session:
+        stale = session.query(db.AssistantTurn).filter_by(user_id=user_id).one()
+        assert stale.outcome == "processing"
+        assert session.query(db.AssistantModelCall).filter_by(turn_id=stale.id).count() == int(provider_started)
+
+    sent = []
+
+    async def answer(message, text, **_):
+        sent.append(text)
+        return telegram_message(message.chat.id, 100 + len(sent), text)
+
+    monkeypatch.setattr(Message, "answer", answer)
+    if provider_started:
+        await send_update(actor, 1, "Перерване питання")
+        await send_update(actor, 2, "Нове питання")
+        assert sent[0].startswith("Результат попереднього звернення не підтверджено")
+        assert sent[1].startswith("Добовий ліміт")
+    else:
+        # Telegram need not redeliver the first update for quota to recover.
+        await send_update(actor, 2, "Нове питання")
+        await send_update(actor, 1, "Перерване питання")
+        assert sent == ["Відповідь Coach", "Не вдалося обробити повідомлення. Надішли його ще раз."]
+    await send_update(actor, 1, "Перерване питання")
+    assert len(sent) == 2
+    model.assert_awaited_once()
+    with connect() as session:
+        old = session.query(db.AssistantTurn).filter_by(user_id=user_id, telegram_message_id=1).one()
+        assert old.outcome == "interrupted" and old.telegram_outcome == "interruption_notified"
+        assert session.query(db.AssistantTurn).filter_by(user_id=user_id).count() == 2
 
 
 async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, monkeypatch):

@@ -11,8 +11,9 @@ import re
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from app.access import AccessDenied
 from app.config import settings
-from app.db import AssistantBudgetDay, AssistantModelCall, AssistantTurn
+from app.db import AssistantBudgetDay, AssistantModelCall, AssistantTurn, Deployment
 
 
 DAILY_USER_LIMIT = "daily_user_limit"
@@ -22,9 +23,16 @@ DAILY_USER_LIMIT = "daily_user_limit"
 class Admission:
     turn_id: int
     outcome: str
+    provider_may_have_run: bool = False
 
 
-def register_attempt(db, user_id, message_id, received_at, *, admitted):
+def _has_provider_call():
+    return select(AssistantModelCall.turn_id).where(
+        AssistantModelCall.turn_id == AssistantTurn.id,
+    ).correlate(AssistantTurn).exists()
+
+
+def register_attempt(db, user_id, message_id, received_at, *, admitted, retire_abandoned=False):
     # The caller owns the account row lock. A retry cannot count the same
     # Telegram message twice, including attempts rejected for capacity.
     turn_id = db.execute(insert(AssistantTurn).values(
@@ -32,7 +40,26 @@ def register_attempt(db, user_id, message_id, received_at, *, admitted):
         outcome="processing",
     ).on_conflict_do_nothing(constraint="uq_assistant_turn_message").returning(AssistantTurn.id)).scalar_one_or_none()
     if turn_id is None:
+        if admitted and retire_abandoned:
+            # The single polling owner holds the actor's Coach slot. An older
+            # processing row has no live handler when that slot is available.
+            interrupted = db.execute(update(AssistantTurn).where(
+                AssistantTurn.user_id == user_id, AssistantTurn.telegram_message_id == message_id,
+                or_(AssistantTurn.outcome == "processing",
+                    (AssistantTurn.outcome == "interrupted") & AssistantTurn.telegram_outcome.is_(None)),
+            ).values(outcome="interrupted", fallback=True, telegram_outcome="interruption_notice_claimed")
+                .returning(AssistantTurn.id, _has_provider_call())).one_or_none()
+            if interrupted is not None:
+                return Admission(interrupted[0], "interrupted", interrupted[1])
         return None
+
+    if admitted and retire_abandoned:
+        start = datetime.combine(received_at.astimezone(timezone.utc).date(), time.min, tzinfo=timezone.utc)
+        db.execute(update(AssistantTurn).where(
+            AssistantTurn.user_id == user_id, AssistantTurn.id != turn_id,
+            AssistantTurn.received_at >= start, AssistantTurn.received_at < start + timedelta(days=1),
+            AssistantTurn.outcome == "processing",
+        ).values(outcome="interrupted", fallback=True))
 
     previous = db.execute(select(AssistantTurn.received_at).where(
         AssistantTurn.user_id == user_id,
@@ -60,13 +87,12 @@ def _user_daily_limit_reached(db, user_id, turn_id, received_at):
         return False
     day = received_at.astimezone(timezone.utc).date()
     start = datetime.combine(day, time.min, tzinfo=timezone.utc)
-    has_call = select(AssistantModelCall.turn_id).where(AssistantModelCall.turn_id == AssistantTurn.id).exists()
     charged_or_in_progress = select(AssistantTurn.id).where(
         AssistantTurn.user_id == user_id,
         AssistantTurn.received_at >= start,
         AssistantTurn.received_at < start + timedelta(days=1),
         AssistantTurn.id != turn_id,
-        or_(AssistantTurn.outcome == "processing", has_call),
+        or_(AssistantTurn.outcome == "processing", _has_provider_call()),
     ).order_by(AssistantTurn.received_at).limit(limit)
     # The ingress user lock makes this check and the new processing row atomic.
     return db.scalar(select(func.count()).select_from(charged_or_in_progress.subquery())) == limit
@@ -100,13 +126,15 @@ class TurnTrace:
 current_turn: ContextVar[TurnTrace | None] = ContextVar("assistant_turn", default=None)
 
 
-def reserve_provider_call(session_factory, turn_id, model):
+def reserve_provider_call(session_factory, turn_id, model, *, deployment_id=None):
     reserve = settings.AI_ASSISTANT_CALL_RESERVE_CENTS * 10_000
     ceiling = settings.AI_ASSISTANT_DAILY_BUDGET_CENTS * 10_000
     budget = AssistantBudgetDay.__table__
     call = AssistantModelCall.__table__
     with session_factory() as db:
-        received_at = db.scalar(select(AssistantTurn.received_at).where(AssistantTurn.id == turn_id))
+        received_at = db.scalar(select(AssistantTurn.received_at).where(
+            AssistantTurn.id == turn_id, AssistantTurn.outcome == "processing",
+        ).with_for_update())
         if received_at is None:
             return None
         day = received_at.astimezone(timezone.utc).date()
@@ -121,6 +149,10 @@ def reserve_provider_call(session_factory, turn_id, model):
         if reservation is None:
             return None
         db.execute(insert(call).values(turn_id=turn_id, attempt=1, requested_model=model, outcome="started"))
+        if deployment_id is not None and not db.scalar(
+            select(Deployment.assistant_enabled).where(Deployment.id == deployment_id)
+        ):
+            raise AccessDenied()
         db.commit()
     return day, reserve
 
@@ -249,6 +281,17 @@ def persist_trace(session_factory, turn_id, trace, total_ms):
         ))
         _settle_reservation(db, trace)
         db.commit()
+
+
+def persist_interruption_notice(session_factory, turn_id, trace):
+    # A notice about the interruption is distinct from delivery of a Coach reply.
+    outcome = "interruption_notified" if trace.telegram_outcome == "acknowledged" else trace.telegram_outcome
+    if outcome is not None:
+        with session_factory() as db:
+            db.execute(update(AssistantTurn).where(
+                AssistantTurn.id == turn_id, AssistantTurn.telegram_outcome == "interruption_notice_claimed",
+            ).values(telegram_outcome=outcome))
+            db.commit()
 
 
 def report(db, user_id, start, end, *, after=0, limit=100):

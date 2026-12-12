@@ -1001,7 +1001,9 @@ def _admit_text_ingress(db, ingress, user, message, text, received_at, coach_adm
 
     if ingress.assistant_disabled:
         return
-    admission = assistant_metrics.register_attempt(db, user.id, message.message_id, received_at, admitted=coach_admitted)
+    admission = assistant_metrics.register_attempt(
+        db, user.id, message.message_id, received_at, admitted=coach_admitted, retire_abandoned=True,
+    )
     ingress.admission = admission
     if admission is None or admission.outcome != "processing":
         return
@@ -1110,6 +1112,12 @@ async def _route_text(message, admitted, release_coach, release_ingress, release
             refusal = _COACH_BUSY_REPLY
             if ingress.admission.outcome == assistant_metrics.DAILY_USER_LIMIT:
                 refusal = "Добовий ліміт ходів із ШІ-асистентом вичерпано. Він оновиться о 00:00 UTC."
+            elif ingress.admission.outcome == "interrupted":
+                refusal = (
+                    "Результат попереднього звернення не підтверджено. Надішли нове повідомлення."
+                    if ingress.admission.provider_may_have_run
+                    else "Не вдалося обробити повідомлення. Надішли його ще раз."
+                )
             await _send_assistant_refusal(message, refusal, release_polling_slot)
             return
 
@@ -1120,9 +1128,12 @@ async def _route_text(message, admitted, release_coach, release_ingress, release
     finally:
         assistant_metrics.current_turn.reset(token)
         try:
-            write = assistant_metrics.write_accounting if ingress.admission.outcome == "processing" else run_db
-            await write(assistant_metrics.persist_trace, SessionLocal, ingress.admission.turn_id, trace,
-                        assistant_metrics.ms_since(trace.started_at))
+            if ingress.admission.outcome == "interrupted":
+                await run_db(assistant_metrics.persist_interruption_notice, SessionLocal, ingress.admission.turn_id, trace)
+            else:
+                write = assistant_metrics.write_accounting if ingress.admission.outcome == "processing" else run_db
+                await write(assistant_metrics.persist_trace, SessionLocal, ingress.admission.turn_id, trace,
+                            assistant_metrics.ms_since(trace.started_at))
         except Exception as exc:
             logger.warning("assistant_metrics_write_failed type=%s", type(exc).__name__)
 
