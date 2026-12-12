@@ -151,11 +151,13 @@ def _ensure_user(db, tg_user, *, commit=True):
 _COACH_TELEGRAM_REPLY_LIMIT = 4000
 _COACH_WORKERS = 4
 _ASSISTANT_REFUSAL_WORKERS = 8
+_ASSISTANT_REFUSAL_PENDING_LIMIT = 100
 _COACH_SEND_TIMEOUT = 10
-_COACH_BUSY_REPLY = "ШІ-асистент тимчасово недоступний. Спробуй трохи пізніше."
+_COACH_BUSY_REPLY = "ШІ-асистент зараз зайнятий. Спробуй трохи пізніше."
 _ASSISTANT_DISABLED_REPLY = "ШІ-асистент у цій групі недоступний. Скористайся кнопками меню."
 _coach_active: set[int] = set()
 _coach_refusing: set[int] = set()
+_refusal_send_slots = asyncio.Semaphore(_ASSISTANT_REFUSAL_WORKERS)
 
 
 def _coach_reply_parts(text: str | None) -> list[str]:
@@ -1118,8 +1120,9 @@ async def _route_text(message, admitted, release_coach, release_ingress, release
     finally:
         assistant_metrics.current_turn.reset(token)
         try:
-            await run_db(assistant_metrics.persist_trace, SessionLocal, ingress.admission.turn_id, trace,
-                         assistant_metrics.ms_since(trace.started_at))
+            write = assistant_metrics.write_accounting if ingress.admission.outcome == "processing" else run_db
+            await write(assistant_metrics.persist_trace, SessionLocal, ingress.admission.turn_id, trace,
+                        assistant_metrics.ms_since(trace.started_at))
         except Exception as exc:
             logger.warning("assistant_metrics_write_failed type=%s", type(exc).__name__)
 
@@ -1151,7 +1154,13 @@ async def unsupported_input(message: Message):
 async def _send_assistant_refusal(message, text, release_polling_slot):
     trace = assistant_metrics.current_turn.get()
     actor = message.from_user.id
-    if actor in _coach_refusing or len(_coach_refusing) >= _ASSISTANT_REFUSAL_WORKERS:
+    if actor in _coach_refusing:
+        if trace is not None:
+            trace.telegram_outcome = "refusal_coalesced"
+        return
+    # Keep at most one polling batch's worth of pending notices. Waiting and
+    # sending both release polling capacity and share one notice per actor.
+    if len(_coach_refusing) >= _ASSISTANT_REFUSAL_PENDING_LIMIT:
         if trace is not None:
             trace.telegram_outcome = "refusal_transport_busy"
         return
@@ -1159,7 +1168,17 @@ async def _send_assistant_refusal(message, text, release_polling_slot):
     try:
         if release_polling_slot is not None:
             release_polling_slot()
-        await _answer_coach(message, text)
+        try:
+            async with asyncio.timeout(_COACH_SEND_TIMEOUT + 2):
+                await _refusal_send_slots.acquire()
+        except TimeoutError:
+            if trace is not None:
+                trace.telegram_outcome = "refusal_wait_timeout"
+            return
+        try:
+            await _answer_coach(message, text)
+        finally:
+            _refusal_send_slots.release()
     finally:
         _coach_refusing.remove(actor)
 

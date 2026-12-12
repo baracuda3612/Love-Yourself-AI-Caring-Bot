@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy import text
 
 from app import access, access_proof, assistant_metrics
 from app.blocking_db import BlockingLane, DBBusyError
@@ -44,11 +45,17 @@ async def deployment_assistant(request: Request):
 async def assistant_usage(request: Request, user_id: int, start: datetime, end: datetime, after: int = 0):
     await _operator_db.run(_operator, request)
     try:
-        report = await _assistant_reports.run(_commit, assistant_metrics.report, user_id=user_id,
+        report = await _assistant_reports.run(_read_assistant_report, user_id=user_id,
                                               start=start, end=end, after=after)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     return report
+
+
+def _read_assistant_report(**filters):
+    with SessionLocal() as db:
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        return assistant_metrics.report(db, **filters)
 
 
 def _commit(operation, **kwargs):

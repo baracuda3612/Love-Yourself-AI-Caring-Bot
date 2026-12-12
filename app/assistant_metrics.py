@@ -1,5 +1,6 @@
 """Assistant operations telemetry. Store no conversation or tool data."""
 
+import asyncio
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -90,6 +91,7 @@ class TurnTrace:
     calls: list[dict] = field(default_factory=list)
     budget_day: date | None = None
     reserved_microusd: int = 0
+    reservation_settled: bool = False
 
     def result(self, outcome, *, fallback=False):
         self.outcome, self.fallback = outcome, fallback
@@ -198,34 +200,54 @@ def call_measurement(requested_model, outcome, latency_ms, response=None):
                 output_tokens=output_tokens, estimated_usd=estimate, rates=rate_snapshot)
 
 
+_accounting_write = asyncio.Lock()
+
+
+async def write_accounting(operation, /, *args):
+    # Only admitted Coach handlers use this path. They wait for one short DB
+    # operation at a time, without competing for an ingress worker slot.
+    async with _accounting_write:
+        return await asyncio.to_thread(operation, *args)
+
+
+def settle_provider_call(trace):
+    with trace.session_factory() as db:
+        _settle_reservation(db, trace)
+        db.commit()
+
+
+def _settle_reservation(db, trace):
+    if trace.budget_day is None or trace.reservation_settled:
+        return
+    started_call = (AssistantModelCall.turn_id == trace.turn_id, AssistantModelCall.attempt == 1,
+                    AssistantModelCall.outcome == "started")
+    if trace.calls:
+        measurement, = trace.calls  # The runtime allows one provider attempt.
+        finished = db.execute(update(AssistantModelCall).where(*started_call).values(**measurement)).rowcount
+        estimate = measurement["estimated_usd"]
+        if finished and estimate is not None:
+            actual = int((estimate * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+            db.execute(update(AssistantBudgetDay).where(AssistantBudgetDay.day == trace.budget_day).values(
+                committed_microusd=AssistantBudgetDay.committed_microusd - trace.reserved_microusd + actual,
+            ))
+    elif trace.model_start_ms is None:
+        # A deterministic pre-provider refusal releases its reservation.
+        cancelled = db.execute(delete(AssistantModelCall).where(*started_call)).rowcount
+        if cancelled:
+            db.execute(update(AssistantBudgetDay).where(AssistantBudgetDay.day == trace.budget_day).values(
+                call_count=AssistantBudgetDay.call_count - 1,
+                committed_microusd=AssistantBudgetDay.committed_microusd - trace.reserved_microusd,
+            ))
+
+
 def persist_trace(session_factory, turn_id, trace, total_ms):
     with session_factory() as db:
-        saved = db.execute(update(AssistantTurn).where(AssistantTurn.id == turn_id).values(
+        db.execute(update(AssistantTurn).where(AssistantTurn.id == turn_id).values(
             outcome=trace.outcome, fallback=trace.fallback, telegram_outcome=trace.telegram_outcome,
             model_start_ms=trace.model_start_ms, tool_decision_ms=trace.tool_decision_ms,
             backend_ms=trace.backend_ms, telegram_ack_ms=trace.telegram_ack_ms, total_ms=total_ms,
-        ).returning(AssistantTurn.id)).scalar_one_or_none()
-        if saved is None:
-            return
-        started_call = (AssistantModelCall.turn_id == turn_id, AssistantModelCall.attempt == 1,
-                        AssistantModelCall.outcome == "started")
-        if trace.calls:
-            measurement, = trace.calls  # The runtime allows one provider attempt.
-            finished = db.execute(update(AssistantModelCall).where(*started_call).values(**measurement)).rowcount
-            estimate = measurement["estimated_usd"]
-            if finished and estimate is not None:
-                actual = int((estimate * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
-                db.execute(update(AssistantBudgetDay).where(AssistantBudgetDay.day == trace.budget_day).values(
-                    committed_microusd=AssistantBudgetDay.committed_microusd - trace.reserved_microusd + actual,
-                ))
-        elif trace.budget_day is not None and trace.model_start_ms is None:
-            # A deterministic pre-provider refusal releases its reservation.
-            cancelled = db.execute(delete(AssistantModelCall).where(*started_call)).rowcount
-            if cancelled:
-                db.execute(update(AssistantBudgetDay).where(AssistantBudgetDay.day == trace.budget_day).values(
-                    call_count=AssistantBudgetDay.call_count - 1,
-                    committed_microusd=AssistantBudgetDay.committed_microusd - trace.reserved_microusd,
-                ))
+        ))
+        _settle_reservation(db, trace)
         db.commit()
 
 

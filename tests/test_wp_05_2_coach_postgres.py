@@ -16,7 +16,7 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, GetMe, 
 from aiogram.types import CallbackQuery, File, Message, Update, User as TelegramUser
 from sqlalchemy.orm import Session
 
-from app import access, coach_history, coach_images, db, lifecycle, orchestrator, privacy, scheduler, telegram
+from app import access, assistant_metrics, coach_history, coach_images, db, lifecycle, orchestrator, privacy, scheduler, telegram
 from test_wp_03_5_postgres_completion import pg_engine, source_plan, terminalize
 from test_wp_05_1_coach_context import provider, tool_response
 from test_wp_05_2_coach_loop import text_response
@@ -35,6 +35,7 @@ def connect(pg_engine, monkeypatch):
     monkeypatch.setattr(telegram, "SessionLocal", session)
     monkeypatch.setattr(orchestrator, "SessionLocal", session)
     monkeypatch.setattr(coach_history, "SessionLocal", session)
+    monkeypatch.setattr(assistant_metrics, "_accounting_write", asyncio.Lock())
     monkeypatch.setattr(orchestrator, "get_stm_history", AsyncMock(return_value=[]))
     monkeypatch.setattr(orchestrator.session_memory, "get_pending_action", AsyncMock(return_value=None))
     monkeypatch.setattr(orchestrator.session_memory, "append_message", AsyncMock())

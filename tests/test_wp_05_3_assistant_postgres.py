@@ -2,11 +2,14 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 
 from aiogram.types import Message, Update
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 
-from app import access, assistant_metrics, db, telegram, user_menu
+from app import access, access_http, access_proof, api, assistant_metrics, db, orchestrator, telegram, user_menu
 from test_wp_05_1_coach_context import provider, tool_response
 from test_wp_05_2_coach_loop import text_response
 from test_wp_05_2_coach_postgres import acknowledge, connect, pg_engine, pytestmark, source_plan, telegram_message  # noqa: F401
@@ -55,14 +58,78 @@ async def test_same_app_serves_groups_with_and_without_assistant(connect, monkey
         assert session.query(db.AssistantTurn).filter_by(user_id=disabled_id).count() == 0
 
 
-async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, monkeypatch):
+async def test_operator_disable_stops_text_admitted_before_context_finished(connect, monkeypatch):
+    day = datetime.now(timezone.utc).date()
     with connect() as session:
         user, _ = source_plan(session)
         acknowledge(session, user)
         actor, user_id = user.tg_id, user.id
+        enrollment = session.query(db.DeploymentEnrollment).filter_by(user_id=user_id).one()
+        deployment_id = enrollment.deployment_id
+        budget = session.get(db.AssistantBudgetDay, day)
+        before = (budget.call_count, budget.committed_microusd) if budget else (0, 0)
+        session.commit()
+
+    started, resume = Event(), Event()
+    plan_facts = orchestrator._assistant_plan_facts
+
+    def hold_context(*args, **kwargs):
+        started.set()
+        assert resume.wait(8)
+        return plan_facts(*args, **kwargs)
+
+    async def answer(message, text, **_):
+        return telegram_message(message.chat.id, 100, text)
+
+    monkeypatch.setattr(orchestrator, "_assistant_plan_facts", hold_context)
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(access_http, "SessionLocal", connect)
+    monkeypatch.setattr(access_http.settings, "ACCESS_OPERATOR_SECRET", "disposable-operator")
+    monkeypatch.setattr(access_proof, "rate_limit", lambda *_args, **_kwargs: None)
+    model = provider(monkeypatch, lambda **_: text_response("Should never be sent"))
+    turn_task = asyncio.create_task(send_update(actor, 1, "Який у мене план?"))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        async with AsyncClient(transport=ASGITransport(app=api.app), base_url="http://testserver") as client:
+            response = await client.post(
+                "/access/deployment/assistant",
+                headers={"Authorization": "Bearer disposable-operator"},
+                json={"deployment_id": deployment_id, "enabled": False},
+            )
+        assert response.status_code == 200
+        assert response.json() == {"assistant_enabled": False}
+    finally:
+        resume.set()
+        await asyncio.wait_for(turn_task, 5)
+
+    model.assert_not_awaited()
+    with connect() as session:
+        turn = session.query(db.AssistantTurn).filter_by(user_id=user_id).one()
+        assert turn.fallback
+        assert session.query(db.AssistantModelCall).filter_by(turn_id=turn.id).count() == 0
+        budget = session.get(db.AssistantBudgetDay, day)
+        assert (budget.call_count, budget.committed_microusd) == before
+
+
+async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, monkeypatch):
+    day = datetime.now(timezone.utc).date()
+    with connect() as session:
+        user, _ = source_plan(session)
+        acknowledge(session, user)
+        actor, user_id = user.tg_id, user.id
+        budget = session.get(db.AssistantBudgetDay, day)
+        initial_spend = budget.committed_microusd if budget else 0
         session.commit()
 
     async def answer(message, text, **_):
+        if message.message_id == 1:
+            # The provider charge is already settled before Telegram can block.
+            with connect() as session:
+                turn = session.query(db.AssistantTurn).filter_by(user_id=user_id).one()
+                call = session.query(db.AssistantModelCall).filter_by(turn_id=turn.id).one()
+                assert call.outcome == "completed"
+                assert turn.telegram_outcome is None
+                assert session.get(db.AssistantBudgetDay, day).committed_microusd == initial_spend + 1400
         return telegram_message(message.chat.id, message.message_id + 100, text)
 
     async def model(**kwargs):
@@ -91,6 +158,8 @@ async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, 
         start, end = now - timedelta(seconds=1), now + timedelta(minutes=1)
         view = assistant_metrics.report(session, user_id, start, end, limit=2)
         empty = assistant_metrics.report(session, user_id, end, end + timedelta(minutes=1))
+        reserve = telegram.settings.AI_ASSISTANT_CALL_RESERVE_CENTS * 10_000
+        assert session.get(db.AssistantBudgetDay, day).committed_microusd == initial_spend + 1400 + reserve
     assert view["message_count"] == 3
     assert view["model_call_count"] == mock_provider.await_count == 2
     assert view["turn_outcomes"] == {"tool_confirmed": 1, "timeout": 1, "daily_user_limit": 1}
@@ -112,6 +181,38 @@ async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, 
     assert second["calls"][0]["input_tokens"] is None and second["fallback"] is True
     assert "Приватне звернення" not in repr(view)
     assert "Never include" not in repr(view)
+
+
+def test_operator_report_keeps_summary_and_details_on_one_snapshot(connect, pg_engine, monkeypatch):
+    now = datetime.now(timezone.utc)
+    with connect() as session:
+        user, _ = source_plan(session)
+        user_id = user.id
+        turn = assistant_metrics.register_attempt(session, user_id, 1, now, admitted=True)
+        session.commit()
+
+    changed = False
+
+    def finish_after_first_read(_connection, _cursor, statement, *_):
+        nonlocal changed
+        if changed or "GROUP BY assistant_turns.outcome" not in statement:
+            return
+        changed = True
+        with connect() as writer:
+            writer.get(db.AssistantTurn, turn.turn_id).outcome = "answered"
+            writer.commit()
+
+    monkeypatch.setattr(access_http, "SessionLocal", connect)
+    filters = {"user_id": user_id, "start": now - timedelta(seconds=1), "end": now + timedelta(seconds=1)}
+    event.listen(pg_engine, "after_cursor_execute", finish_after_first_read)
+    try:
+        snapshot = access_http._read_assistant_report(**filters)
+    finally:
+        event.remove(pg_engine, "after_cursor_execute", finish_after_first_read)
+    assert changed
+    assert snapshot["turn_outcomes"] == {"processing": 1}
+    assert snapshot["messages"][0]["outcome"] == "processing"
+    assert access_http._read_assistant_report(**filters)["turn_outcomes"] == {"answered": 1}
 
 
 async def test_rejected_attempts_count_once_and_breaker_runs_before_provider(connect, monkeypatch):

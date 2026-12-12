@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Dict, List, Literal, Optional
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -22,6 +23,7 @@ from app.db import (
     AIPlanStep,
     PlanLifecycleOperation,
     ChatHistory,
+    Deployment,
     SessionLocal,
     User,
     UserEvent,
@@ -370,6 +372,10 @@ def _build_user_context_db(
                     "next_reminder_at": None,
                 }
             context["completion_context"] = _build_idle_finished_context(db, user_id)
+        # Read the bound deployment at the end of context preparation. The
+        # operator's committed switch wins over a snapshot from Telegram ingress.
+        if not db.scalar(select(Deployment.assistant_enabled).where(Deployment.id == access[0])):
+            raise AccessDenied()
         from app.privacy_notice_cache import commit_read_check
         commit_read_check(db)
     return context
@@ -1233,7 +1239,7 @@ async def handle_incoming_message(
     if load_image is None or (image_data_url is not None and message_text):
         await session_memory.append_message(user_id, "user", message_text)
 
-    # Only photo turns cross a fresh access boundary after downloading media.
+    # Reauthorize notice and access for photos after downloading media.
     try:
         context_payload = await build_user_context(
             user_id, message_text, reply_reference=reply_reference,
@@ -1259,6 +1265,14 @@ async def handle_incoming_message(
     except Exception as exc:
         logger.warning("coach_turn_unavailable type=%s", type(exc).__name__)
         return _finalize_reply(_ASSISTANT_UNAVAILABLE)
+    finally:
+        if trace is not None and trace.calls:
+            try:
+                await assistant_metrics.write_accounting(assistant_metrics.settle_provider_call, trace)
+                trace.reservation_settled = True
+            except Exception as exc:
+                # The final turn write can reconcile the same reservation once.
+                logger.warning("assistant_accounting_write_failed type=%s", type(exc).__name__)
     call = trace.calls[-1] if trace is not None and trace.calls else {}
     provider_outcome = call.get("outcome")
     if worker_result.get("reply_type") == "invalid_tool_call":
