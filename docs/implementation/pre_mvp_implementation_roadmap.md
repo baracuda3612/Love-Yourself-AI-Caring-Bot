@@ -46,7 +46,6 @@ approved audit
 → target lifecycle and removal of rejected legacy behavior
 → canonical content, presentation, and scheduled delivery
 → deterministic access, onboarding, controls, and the AI assistant
-→ independent exercise-on-demand channel
 → truthful telemetry, privacy, and reporting
 → hardening and full-system verification
 → isolated testnet acceptance
@@ -139,7 +138,7 @@ new UI. Later WPs remain at roadmap level until their execution planning.
 | Telegram onboarding, returning entry, menu, settings and lifecycle controls | WP-04.3 |
 | Exercise messages, buttons and terminal feedback states | Existing B3 owners; preserve their contracts and verify consistency in WP-09.4 |
 | AI assistant replies, tool-action confirmations and degraded-mode messages | WP-05.1…03 |
-| On-demand exercise entry, results and unavailable states | WP-06 packages |
+| On-demand exercise entry, results and unavailable states | B6 backlog, outside MVP |
 | Personal summaries/reports/continuation and permitted company-facing output | WP-07 packages; report-access/privacy authority remains WP-04.2 |
 | Existing public website and approved buyer-facing product/contact/next-step presentation | WP-08.3 |
 | Company setup instructions, roster submission/validation communication, champion invitation, launch/support/renewal/end-of-access communication | WP-10.1…02; ongoing operational communication in WP-10.4 |
@@ -305,7 +304,7 @@ non-disposable data:
 
 ### Gate G2 — feature integration may start
 
-Required before onboarding, the AI assistant, and on-demand exercises are integrated:
+Required before onboarding and the AI assistant are integrated:
 
 * plan-centric lifecycle authority is verified;
 * one-current-plan and operation-idempotency boundaries exist;
@@ -384,8 +383,6 @@ B4 Deployment access, privacy minimum, onboarding, and deterministic controls
    ↓
 B5 AI assistant integration and bounded agency
    ↓
-B6 Exercise on demand
-   ↓
 B7 Telemetry, cycle summary, aggregation, and founder reporting
    ↓
 B8 Security hardening, legacy closure, documentation, and tooling cleanup
@@ -395,10 +392,9 @@ B9 Full-system verification and isolated testnet release
 B10 Company production gate and controlled launch
 ```
 
-Some foundations are introduced early and completed later. For example, event
-tables are designed under B1, populated by features under B3–B6, and reconciled
-and reported under B7. Early schema work does not prematurely close telemetry
-findings.
+The MVP path moves from B5 to B7 after WP-05.4. B6 remains in the backlog.
+Event tables are designed under B1, populated by shipped feature paths, and
+reconciled and reported under B7.
 
 ### Critical package dependency register
 
@@ -431,17 +427,17 @@ package does not become `READY` until every listed package/gate is satisfied.
 | `WP-05.2` | `WP-05.1`, `WP-02.2`, `WP-SCALE-01` annex closure |
 | `WP-05.3` | `WP-05.2`, `WP-04.2`, `DG-04` disposition |
 | `WP-05.4` | `WP-05.1…05.3` |
-| `WP-06.1` | `WP-01.4`, `WP-03.1`, `WP-03.3`, `WP-04.1` |
-| `WP-06.2` | `WP-06.1`, `WP-03.4`, `WP-04.3`, `WP-05.2` |
-| `WP-06.3` | `WP-06.2`, `WP-01.4`, `WP-04.2` |
-| `WP-07.1` | authoritative feature paths from `WP-02.2`, `WP-03.4`, `WP-04.3`, `WP-05.3`, `WP-06.3` |
+| `WP-06.1` (deferred) | `WP-01.4`, `WP-03.1`, `WP-03.3`, `WP-04.1` |
+| `WP-06.2` (deferred) | `WP-06.1`, `WP-03.4`, `WP-04.3`, `WP-05.2` |
+| `WP-06.3` (deferred) | `WP-06.2`, `WP-01.4`, `WP-04.2` |
+| `WP-07.1` | authoritative feature paths from `WP-02.2`, `WP-03.4`, `WP-04.3`, `WP-05.3` |
 | `WP-07.2` | `WP-07.1` reconciled facts |
 | `WP-07.3` | `WP-01.4`, `WP-04.2`, `WP-07.1` |
-| `WP-07.4` | `WP-03.5`, `WP-06.3`, `WP-07.1` |
-| `WP-08.1` | all replacement paths in B2–B7 that own removed behavior |
+| `WP-07.4` | `WP-03.5`, `WP-07.1` |
+| `WP-08.1` | MVP replacement paths in B2–B5 and B7 that own removed behavior |
 | `WP-08.2` | `WP-00.4`, `WP-05.3`, `WP-07.1`; may proceed beside `WP-08.1` |
 | `WP-08.3` | `WP-07.4`, `WP-08.1`; core product behavior stable |
-| `WP-09.1` | B1–B8 implementation complete enough for a full release candidate |
+| `WP-09.1` | MVP implementation in B1–B5, B7 and B8 complete enough for a release candidate |
 | `WP-09.2` | `WP-08.2`; stable runtime responsibilities |
 | `WP-09.3` | `WP-01.1`, `WP-00.4`, `WP-08.2`, `WP-09.1` |
 | `WP-09.4` | `WP-09.1…09.3`, `DG-03`, required media assets |
@@ -909,7 +905,7 @@ for evidence and the [WP-03.4 handoff](work_packages/WP-03.4_start_message.md).
 
 **Scope**
 
-* one structured presentation object shared by scheduled, on-demand, and AI assistant
+* one structured presentation object shared by scheduled delivery and AI assistant
   context;
 * neutral notification preview and in-chat title, duration, exact steps,
   actions, deadline, status, and media metadata;
@@ -927,8 +923,8 @@ for evidence and the [WP-03.4 handoff](work_packages/WP-03.4_start_message.md).
 
 **Exit criteria**
 
-* scheduled and on-demand render the same content truth without sharing state
-  aggregates;
+* exercise presentation uses the same content facts for scheduled delivery
+  and assistant context;
 * a definite media-send failure attempts the same complete text exercise;
   failure of both sends is reported as failure, never as delivered;
 * the send result identifies the actual GIF or text variant and Telegram
@@ -1169,8 +1165,8 @@ The founder approved onboarding, menu and article copy. Current references:
 
 Founder menu clarification 2026-10-31: a contextual Telegram reply keyboard
 exposes three helper sections before setup and four sections afterward.
-B6 adds the fifth section, «Вправа зараз». Users can navigate with buttons. Every
-helper screen during setup offers return to the exact suspended setup/editor
+«Вправа зараз» is deferred with B6. Every helper screen during setup offers
+return to the exact suspended setup/editor
 with retained accepted settings/draft. See the current
 [concise menu map](work_packages/WP-04.3_menu_map_uk.md) and
 [technical backlog/ownership ledger](work_packages/WP-04.3_technical_backlog.md).
@@ -1194,8 +1190,8 @@ product feedback are implemented in WP-04.3.
   the first MVP, shown and accepted on schedule confirmation without a separate
   day-selection step; confirm directly creates the first plan, then gives
   the actual first-delivery promise. The later approved copy puts cycle
-  duration and controls in the menu/reference sections; the optional immediate
-  pause and its CTA are connected only with the real B6 service. Confirmation
+  duration and controls in the menu/reference sections. The immediate-exercise
+  offer belongs to deferred B6. Confirmation
   offers only confirm/change-settings; optional time/day/timezone edits each
   return to the same short confirmation with current values;
 * create the first plan through the canonical service;
@@ -1238,8 +1234,8 @@ production capacity remain `NOT_PROVEN`.
 
 ## 11. Block 5 — AI assistant integration and bounded agency
 
-**Status:** `IN PROGRESS` for integration. WP-05.1 and WP-05.2 are verified.
-WP-05.3 and WP-05.4 remain open.
+**Status:** `IN PROGRESS` for integration. WP-05.1–05.3 are verified.
+WP-05.4 remains open.
 
 **Depends on:** canonical services from B2 and access/context from B4  
 **Objective:** make the AI assistant reactive, grounded, secure, and non-essential to core
@@ -1337,8 +1333,12 @@ messages into Coach text input and return a text reply.
 
 ### WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
 
-**Status:** `IN PROGRESS`. WP-05.2 is merged. The founder resolved DG-04 on
-2026-12-03. [WP-05.3 contract](work_packages/WP-05.3_start_message.md).
+**Status:** `VERIFIED` for integration. The founder merged
+[PR #281](https://github.com/baracuda3612/Love-Yourself-AI-Caring-Bot/pull/281)
+on 2026-12-16 as `2cb526e` from head `de72584`. See the
+[contract](work_packages/WP-05.3_start_message.md) and
+[integration evidence](work_packages/WP-05.3_evidence.md#закриття-інтеграції).
+WP-09.4 owns device and release-load acceptance.
 
 **Scope**
 
@@ -1387,6 +1387,9 @@ messages into Coach text input and return a text reply.
   cost breaker. Menu and exercise controls remain available once the Coach
   limit is reached. Paid credits, tenant-level budgets on a shared database,
   and a multi-pilot operator dashboard are follow-up work;
+* close interrupted Coach turns on participant ingress, preserve recorded
+  provider charges, and free unused daily quota. Recovery of plan timers is
+  event-driven and also checks durable pending work once at startup;
 * security-safe logs and prompt/tool adversarial tests;
 * DG-04. The assistant directs unanswered product questions to the existing
   «Підтримка» menu. It makes no escalation promise. The founder deferred a
@@ -1399,7 +1402,7 @@ messages into Coach text input and return a text reply.
 
 ### WP-05.4 — AI assistant acceptance and regression suite
 
-**Status:** `NOT STARTED` — depends on WP-05.1…05.3.
+**Status:** `READY` for execution planning. WP-05.1…05.3 are integrated.
 
 Verify resolved and preserved behavior as well as new work:
 
@@ -1407,6 +1410,10 @@ Verify resolved and preserved behavior as well as new work:
 * runtime validations and structured soft failures;
 * wrong-state, cross-user, malformed-time, fabricated-tool, cancellation-
   consent, tool-result, outage, overflow, timeout, and cost-breaker cases;
+* preserve menu, exercise callbacks and scheduled delivery during slow model
+  work and Telegram sends;
+* verify the deployment switch, deterministic busy responses, interrupted-turn
+  quota recovery and the absence of repeated provider calls on replay;
 * AI assistant does not browse, access files, execute arbitrary code, or become the
   authority for lifecycle success.
 
@@ -1424,8 +1431,12 @@ Verify resolved and preserved behavior as well as new work:
 
 ## 12. Block 6 — Independent exercise-on-demand channel
 
-**Status:** `NOT STARTED`  
-**Depends on:** B1, B3, B4, and B5 tool loop  
+**Status:** `DEFERRED` outside MVP since 2026-12-06. WP-06.1…06.3 are
+backlog specifications. The pilot focuses on scheduled delivery and whether
+participants return to the scheduled exercises.
+
+**Depends on:** B1, B3, B4, and B5 tool loop
+
 **Objective:** implement FD-19 without coupling voluntary requests to plan
 lifecycle or corrupting scheduled-channel evidence.
 
@@ -1435,10 +1446,12 @@ same action in the deterministic menu. Both enter the same B6 occurrence
 service; no separate onboarding demo, plan step zero, schedule mutation or
 automatic unsolicited exercise. The post-setup offer is optional, with neutral
 copy and no assumed tension or promised one-minute relief. This revises FD-04's
-base-version no-demo decision specifically after setup completion. B6 remains
-not started; this is a release integration requirement, not completed behavior.
+base-version no-demo decision specifically after setup completion. This
+onboarding and menu design applies when the deferred B6 work resumes.
 
 ### WP-06.1 — Add the occurrence aggregate, service, and selector
+
+**Status:** `DEFERRED` outside MVP.
 
 **Scope**
 
@@ -1452,6 +1465,8 @@ not started; this is a release integration requirement, not completed behavior.
 * no plan, FSM, scheduler-plan, or Redis business mutation.
 
 ### WP-06.2 — Add command and AI assistant entry, delivery, callback, and expiry
+
+**Status:** `DEFERRED` outside MVP.
 
 **Scope**
 
@@ -1469,6 +1484,8 @@ not started; this is a release integration requirement, not completed behavior.
 
 ### WP-06.3 — Add on-demand events, privacy hooks, and reconciliation
 
+**Status:** `DEFERRED` outside MVP.
+
 **Scope**
 
 * canonical requested/delivered/delivery-failed/completed/skipped/expired and
@@ -1484,7 +1501,7 @@ not started; this is a release integration requirement, not completed behavior.
 
 **Primary audit coverage for B6:** `EOD-01…12`, `FD-19`.
 
-**Exit criteria**
+**Backlog acceptance criteria**
 
 * command and AI assistant use one service and differ only by entry surface;
 * duplicate requests/taps create one occurrence and one behavioral outcome;
@@ -1498,7 +1515,8 @@ not started; this is a release integration requirement, not completed behavior.
 ## 13. Block 7 — Telemetry, aggregation, cycle summary, and founder reporting
 
 **Status:** `NOT STARTED`  
-**Depends on:** authoritative feature paths from B2–B6  
+**Depends on:** authoritative MVP feature paths from B2–B5
+
 **Objective:** make beta evidence truthful, privacy-bounded, and reconcilable.
 
 ### WP-07.1 — Complete feature instrumentation and event reconciliation
@@ -1507,11 +1525,10 @@ not started; this is a release integration requirement, not completed behavior.
 
 * use and harden the WP-01.4 event envelope/catalogue and source-operation
   idempotency boundary rather than creating a second logger;
-* verify plan, step, exercise, content, deployment, environment, and on-demand
-  linkage;
+* verify plan, step, exercise, content, deployment, and environment linkage;
 * instrument deployment and onboarding funnel;
 * authoritative delivery, expiry, callback, runtime-action, continuation,
-  AI assistant-turn, and on-demand events;
+  and AI assistant-turn events;
 * separate operational failures from user behavior;
 * remove legacy streak, compensation, engagement, inferred-failure, and
   adaptation event consumers;
@@ -1533,7 +1550,7 @@ not started; this is a release integration requirement, not completed behavior.
 * founder-only report/CSV without conversation/free text.
 
 **Primary audit coverage:** `TEL-14…15`, remaining measurement outcomes of
-`TEL-01…13`, `EOD-12`.
+`TEL-01…13`. `EOD-12` stays with B6 backlog acceptance.
 
 ### WP-07.3 — Complete independent aggregation and personal deletion
 
@@ -1548,8 +1565,8 @@ not started; this is a release integration requirement, not completed behavior.
 * no team, office, channel, exercise, feedback, AI assistant, or small-group slices;
 * aggregation and deletion race tests.
 
-**Primary audit coverage:** `PRIV-06…07`, `TEL-12`, `FD-09`, relevant
-`EOD-10`.
+**Primary audit coverage:** `PRIV-06…07`, `TEL-12`, `FD-09`.
+`EOD-10` stays with B6 backlog acceptance.
 
 ### WP-07.4 — Replace the legacy report with deterministic cycle summary
 
@@ -1557,29 +1574,28 @@ not started; this is a release integration requirement, not completed behavior.
 
 * application-rendered Telegram image and factual text fallback;
 * scheduled numerator/denominator and correct 7/14-day day-level facts;
-* conditional on-demand completed count only when greater than zero;
-* count-only total, no shared adherence percentage;
+* report scheduled counts. A separate on-demand count belongs to future B6
+  reporting acceptance;
 * next delivery/continuation facts from authoritative lifecycle;
 * own the product decision on cycle-summary timing. Give the automatic
   summary its own delivery window before the first exercise of the next
   cycle. Decide the minimum gap, acceptable local hours, whether weekends
   and other non-working days are eligible, and what to do when an early
-  exercise or a late retry leaves no suitable window. Consider weekend
-  delivery and on-demand access as options. Finalize the rule in WP-07.4
+  exercise or a late retry leaves no suitable window. Finalize the rule in WP-07.4
   and apply it to the WP-03.5 reporting path. The successor follows the
   participant's exercise schedule regardless of summary delivery;
 * delivery durability/idempotency and retirement of obsolete evaluative HTML
   path, CTA, streak, persona, adaptation, and long-lived bearer link.
 
-**Primary audit coverage:** `FD-15`, `LIF-14`, `UX-14`, `EOD-09`,
-`PRIV-08` as applicable.
+**Primary audit coverage:** `FD-15`, `LIF-14`, `UX-14`, `PRIV-08` as applicable.
+`EOD-09` stays with B6 backlog acceptance.
 
 **Block exit criteria**
 
 * seeded plans/events/aggregates reconcile exactly;
 * no metric claims observed execution, wellbeing, burnout, productivity, or
   causality;
-* scheduled and on-demand denominators remain separate;
+* MVP reporting denominators are derived from scheduled exercise facts;
 * company report boundary is enforced in schema/query tests;
 * founder view is sufficient to interpret beta without direct DB archaeology.
 
@@ -1588,7 +1604,8 @@ not started; this is a release integration requirement, not completed behavior.
 ## 14. Block 8 — Legacy closure, security hardening, docs, and tooling
 
 **Status:** `NOT STARTED`  
-**Depends on:** replacement paths from B2–B7  
+**Depends on:** replacement paths from B2–B5 and B7
+
 **Objective:** remove contradictory active context and harden the release
 surface after target behavior exists.
 
@@ -1670,7 +1687,8 @@ otherwise. Do not scatter new behavior around it.
 ## 15. Block 9 — Full-system verification and isolated testnet release
 
 **Status:** `NOT STARTED`  
-**Depends on:** B1–B8  
+**Depends on:** MVP implementation from B1–B5, B7 and B8
+
 **Objective:** prove the exact release artifact works under normal, failure,
 restart, and recovery conditions.
 
@@ -1758,7 +1776,7 @@ See [the acceptance scenarios](work_packages/WP-04.3_acceptance_followups.md).
   packages; exercise browser/email/Telegram transitions and representative
   buyer/champion paths, including failure, return and recovery states;
 * enrollment → onboarding → delivery → complete/skip/feedback → expiry → time
-  change → pause/resume/cancel → AI assistant/tool → summary → continuation → on-demand;
+  change → pause/resume/cancel → AI assistant/tool → summary → continuation;
 * duplicate tap/update and stale callback;
 * Telegram timeout, GIF failure, OpenAI outage, Redis outage, database outage,
   SIGTERM during delivery, restart between side effects, and restored database;
@@ -1979,7 +1997,7 @@ Cross-package dependencies remain in the package descriptions above.
 | Legacy `LEG-01…04` | WP-02.1: `LEG-01…02`; WP-08.1: `LEG-03…04` |
 | Company deployment `COMP-01…10` | WP-04.1: `COMP-01`, `COMP-04`, `COMP-06`, `COMP-08`; WP-04.2: `COMP-07` notice-version binding; WP-07.1: `COMP-02`; WP-10.1: `COMP-03`, `COMP-05`, `COMP-07` legal/company launch gate; WP-10.2: `COMP-09…10` |
 | Operations `OPS-01…12` | WP-01.1: `OPS-02`, `OPS-07`; WP-09.1: `OPS-05`; WP-09.2: `OPS-03…04`, `OPS-09`; WP-09.3: `OPS-01`, `OPS-06`, `OPS-08`; WP-09.4: `OPS-10…11`; WP-03.3/03.4: preserve `OPS-12` |
-| Exercise on demand `EOD-01…12` | WP-06.1…06.3: `EOD-01…12` according to the audit's required implementation order |
+| Exercise on demand `EOD-01…12` | Deferred B6 backlog. WP-06.1…06.3 retain the audit's required implementation order. |
 | Miscellaneous `MISC-01…06` | WP-04.1: `MISC-01`; deferred: `MISC-02`; WP-08.3: `MISC-03…06` |
 
 ### Founder Decision implementation index
@@ -2000,7 +2018,7 @@ Cross-package dependencies remain in the package descriptions above.
 | `FD-16` | WP-03.1/03.3 instructional GIF boundary; 2026-10-01 founder override requires only three instructional GIFs; six text-only records are valid |
 | `FD-17` | WP-05.3 AI assistant admission and cost controls |
 | `FD-18` | WP-04.1 access and WP-10.2 production deployment |
-| `FD-19` | B6 independent on-demand channel |
+| `FD-19` | B6 independent on-demand channel, deferred outside MVP |
 
 ---
 
@@ -2041,12 +2059,10 @@ block exit gate passes.
 - [ ] B5 — AI assistant integration and bounded agency
   - [x] WP-05.1 — Build canonical AI assistant context and plan-aware tool exposure
   - [x] WP-05.2 — Implement the bounded tool-result loop
-  - [ ] WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
+  - [x] WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
   - [ ] WP-05.4 — AI assistant acceptance and regression suite
-- [ ] B6 — Independent exercise-on-demand channel
-  - [ ] WP-06.1 — Add the occurrence aggregate, service, and selector
-  - [ ] WP-06.2 — Add command and AI assistant entry, delivery, callback, and expiry
-  - [ ] WP-06.3 — Add on-demand events, privacy hooks, and reconciliation
+- B6 — Independent exercise-on-demand channel. `DEFERRED` outside MVP.
+  - WP-06.1–06.3 remain in the B6 backlog.
 - [ ] B7 — Telemetry, aggregation, cycle summary, and founder reporting
   - [ ] WP-07.1 — Complete feature instrumentation and event reconciliation
   - [ ] WP-07.2 — Implement canonical metrics and restricted founder view
@@ -2071,9 +2087,9 @@ block exit gate passes.
 
 | Field | Value |
 |---|---|
-| Last completed package | [WP-05.2 — bounded tool-result loop](work_packages/WP-05.2_evidence.md#закриття-інтеграції), merged in PR #279. |
-| Active package | [WP-05.3 — failure, privacy, concurrency, and cost boundaries](#wp-053--add-failure-privacy-concurrency-and-cost-boundaries). `IN PROGRESS`. B5 remains `IN PROGRESS`. |
-| Next action | Complete WP-05.3 verification and record local, provider, and release evidence. DG-04 was resolved on 2026-12-03. |
+| Last completed package | [WP-05.3 — failure, privacy, concurrency, and cost boundaries](work_packages/WP-05.3_evidence.md#закриття-інтеграції), merged in PR #281 as `2cb526e`. |
+| Next package | [WP-05.4 — AI assistant acceptance and regression suite](#wp-054--ai-assistant-acceptance-and-regression-suite). `READY` for execution planning. B5 remains `IN PROGRESS`. |
+| Next action | Run the WP-05.4 regression suite against integrated WP-05.1…05.3. After WP-05.4 the MVP path moves to B7. |
 | Open release acceptance | Read [A43-01…06](work_packages/WP-04.3_acceptance_followups.md) when preparing WP-09.1, WP-09.3, WP-09.4, WP-10.1, WP-10.2 and WP-10.3. Carry each assigned scenario and its expected result and evidence into the owning WP plan. G1/G3/G4 and the applicable medical/device gates remain in force. |
 
 ### Private founder log

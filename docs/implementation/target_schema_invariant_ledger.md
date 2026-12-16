@@ -174,7 +174,7 @@ change.
 | `ux_privacy_notice_versions_one_current` | Unique constant/current marker where `is_current`. | WP-04.2 |
 | `ux_feedback_exercise_plan_step` | Unique `(user_id, plan_step_id)` where `source='exercise_efficacy' AND plan_step_id IS NOT NULL`. | WP-03.4 |
 | `ux_feedback_exercise_on_demand` | Unique `(user_id, on_demand_request_id)` where `source='exercise_efficacy' AND on_demand_request_id IS NOT NULL`. | WP-06.1 |
-| `ux_feedback_assistant_message` | Unique `(user_id, assistant_message_id)` where `source='assistant_quality'`. | WP-05.2 |
+| `ix_feedback_assistant_source` | Lookup index on `feedback_events(assistant_message_id)`. Feedback operation uniqueness comes from `uq_feedback_events_source_operation` on `(source, source_operation_id)`. | WP-05.3 renamed the existing index |
 | `ux_on_demand_exercise_requests_one_open` | Unique `on_demand_exercise_requests(user_id)` where `status IN ('pending_delivery','delivered')`. | WP-06.1 |
 | `uq_on_demand_exercise_requests_source_operation` | Unique `on_demand_exercise_requests(source_operation_id)`. | WP-06.1 |
 | `ux_exercise_deliveries_one_sent` | Unique source occurrence where delivery state is successful; retries remain separate attempts. | WP-03.4/WP-06.2 |
