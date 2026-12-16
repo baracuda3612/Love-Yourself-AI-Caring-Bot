@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -56,7 +57,7 @@ ReceiptSessionLocal = sessionmaker(bind=receipt_engine, autoflush=False, expire_
 Base = declarative_base()
 logger = logging.getLogger(__name__)
 
-EXPECTED_ALEMBIC_REVISION = "20261202_coach_media"
+EXPECTED_ALEMBIC_REVISION = "20261203_assistant_metrics"
 
 
 class SchemaVersionError(RuntimeError):
@@ -250,7 +251,7 @@ class UserProfile(Base):
         JSONB,
         default=lambda: ["MON", "TUE", "WED", "THU", "FRI"],
     )
-    coach_persona = Column(String(20), nullable=True)
+    assistant_persona = Column(String(20), nullable=True)
     pulse_sent_indices = Column(JSONB, nullable=True, default=list)
 
     # WP-01.3 compatibility storage only; never read/written as lifecycle.
@@ -623,6 +624,7 @@ class Deployment(Base):
     renewal_due_at = Column(DateTime(timezone=True), nullable=True)
     enrollment_open = Column(Boolean, nullable=False, default=False)
     delivery_enabled = Column(Boolean, nullable=False, default=False)
+    assistant_enabled = Column(Boolean, nullable=False, server_default=text("true"))
     timezone_mode = Column(
         Enum("single", "distributed", name="deployment_timezone_mode"), nullable=False
     )
@@ -1080,6 +1082,57 @@ class PlanCompletion(Base):
     released_at = Column(DateTime(timezone=True))
 
 
+class AssistantTurn(Base):
+    __tablename__ = "assistant_turns"
+    __table_args__ = (
+        UniqueConstraint("user_id", "telegram_message_id", name="uq_assistant_turn_message"),
+        Index("ix_assistant_turn_user_time", "user_id", "received_at"),
+        Index("ix_assistant_turn_time", "received_at"),
+    )
+
+    id = Column(BigInteger, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    telegram_message_id = Column(BigInteger, nullable=False)
+    received_at = Column(DateTime(timezone=True), nullable=False)
+    outcome = Column(String(32), nullable=False)
+    fallback = Column(Boolean, nullable=False, server_default=text("false"))
+    telegram_outcome = Column(String(32))
+    model_start_ms = Column(Integer)
+    tool_decision_ms = Column(Integer)
+    backend_ms = Column(Integer)
+    telegram_ack_ms = Column(Integer)
+    total_ms = Column(Integer)
+
+
+class AssistantBudgetDay(Base):
+    __tablename__ = "assistant_budget_days"
+
+    day = Column(Date, primary_key=True)
+    call_count = Column(Integer, nullable=False)
+    committed_microusd = Column(BigInteger, nullable=False)
+
+
+class AssistantModelCall(Base):
+    __tablename__ = "assistant_model_calls"
+
+    turn_id = Column(BigInteger, ForeignKey("assistant_turns.id", ondelete="CASCADE"), primary_key=True)
+    attempt = Column(Integer, primary_key=True)
+    requested_model = Column(String(100), nullable=False)
+    model = Column(String(100))
+    outcome = Column(String(32), nullable=False)
+    incomplete_reason = Column(String(32))
+    latency_ms = Column(Integer)
+    input_tokens = Column(Integer)
+    uncached_input_tokens = Column(Integer)
+    cache_read_tokens = Column(Integer)
+    cache_write_tokens = Column(Integer)
+    cache_write_30m_tokens = Column(Integer)
+    cache_write_12h_tokens = Column(Integer)
+    output_tokens = Column(Integer)
+    estimated_usd = Column(Numeric(18, 10))
+    rates = Column(JSONB)
+
+
 class FeedbackEvent(Base):
     __tablename__ = "feedback_events"
     __table_args__ = (
@@ -1093,7 +1146,7 @@ class FeedbackEvent(Base):
     source = Column(
         Enum(
             "exercise_efficacy",
-            "coach_quality",
+            "assistant_quality",
             "product_feedback",
             name="feedback_source",
         ),
@@ -1103,7 +1156,7 @@ class FeedbackEvent(Base):
     plan_step_id = Column(
         Integer, ForeignKey("ai_plan_steps.id", ondelete="RESTRICT"), nullable=True
     )
-    coach_message_id = Column(
+    assistant_message_id = Column(
         BigInteger, ForeignKey("chat_history.id", ondelete="RESTRICT"), nullable=True
     )
     source_message_id = Column(
@@ -1118,7 +1171,7 @@ class FeedbackEvent(Base):
             "confusion",
             "feature_request",
             "content",
-            "coach",
+            "assistant",
             "other",
             name="feedback_category",
         ),

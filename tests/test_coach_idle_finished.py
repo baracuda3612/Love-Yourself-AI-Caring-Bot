@@ -4,6 +4,8 @@ import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import json
+
 import pytest
 
 os.environ.setdefault("BOT_TOKEN", "test-token")
@@ -146,9 +148,8 @@ def test_context_message_includes_completion_context_when_present():
 
     message = assistant_agent._context_message(payload)
 
-    assert '"completion_context"' in message
-    assert '"total_days": 14' in message
-    assert '"completion_rate": 95' in message
+    facts = json.loads(message.split("\n", 1)[1])
+    assert facts["completion_context"] == {"total_days": 14, "completion_rate": 95}
 
 
 def test_context_message_no_profile_snapshot():
@@ -162,7 +163,7 @@ def test_context_message_no_profile_snapshot():
     assert "user_profile" not in message
 
 
-def test_compose_messages_injects_english_product_map_before_runtime_context():
+def test_compose_messages_injects_english_coach_reference_before_runtime_context():
     messages = assistant_agent._compose_messages(
         {
             "current_mode": "ACTIVE",
@@ -173,10 +174,27 @@ def test_compose_messages_injects_english_product_map_before_runtime_context():
 
     assert messages[0] == {"role": "system", "content": assistant_agent.ASSISTANT_SYSTEM_PROMPT}
     assert messages[1] == {"role": "system", "content": assistant_agent.ASSISTANT_PRODUCT_MAP}
-    assert messages[1]["content"].startswith("# Love Yourself Product Map")
     assert messages[2]["role"] == "system"
     assert messages[2]["content"].startswith("Current runtime context")
     assert messages[-1] == {"role": "user", "content": "Привіт"}
+
+
+def test_coach_sends_recent_complete_history_and_current_message_once():
+    old = [{"role": "user", "content": "немає у вікні " * 80}]
+    recent = [
+        {"role": "user", "content": "Йдеться про презентацію"},
+        {"role": "assistant", "content": "Що найбільше заважає почати?"},
+    ]
+    current = {"role": "user", "content": "Дуже довгий поточний запит " * 100}
+    messages = assistant_agent._compose_messages({
+        "message_text": current["content"], "current_message_recorded": True,
+        "short_term_history": old + recent + [current],
+    })
+
+    assert len(messages) == 5
+    assert messages[3]["role"] == "user"
+    assert json.loads(messages[3]["content"]) == {"conversation_history": recent}
+    assert messages[-1] == current
 
 
 @pytest.mark.parametrize(

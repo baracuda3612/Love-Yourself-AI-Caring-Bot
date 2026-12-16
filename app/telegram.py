@@ -3,8 +3,10 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
+from time import monotonic
 from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
@@ -21,7 +23,7 @@ from app.coach_images import IMAGE_MIME_TYPES, load_coach_image
 from app.config import settings
 from app.blocking_db import DBBusyError, run_db, schedule_effects_lane
 from app.db import AIPlan, AIPlanDay, AIPlanStep, ChatHistory, MenuInput, SessionLocal, User, UserEvent, UserProfile
-from app import menu_input, onboarding, user_menu
+from app import assistant_metrics, menu_input, onboarding, user_menu
 from app.orchestrator import CoachIngressAccess, handle_incoming_message, session_memory
 from app.telemetry import log_user_event
 from app.step_action_ingress import PollingStepActions, track_step_action
@@ -147,8 +149,15 @@ def _ensure_user(db, tg_user, *, commit=True):
 
 
 _COACH_TELEGRAM_REPLY_LIMIT = 4000
-_coach_photo_slots = asyncio.Semaphore(4)
-_coach_send_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_COACH_WORKERS = 4
+_ASSISTANT_REFUSAL_WORKERS = 8
+_ASSISTANT_REFUSAL_PENDING_LIMIT = 100
+_COACH_SEND_TIMEOUT = 10
+_COACH_BUSY_REPLY = "ШІ-асистент зараз зайнятий. Спробуй трохи пізніше."
+_ASSISTANT_DISABLED_REPLY = "ШІ-асистент у цій групі недоступний. Скористайся кнопками меню."
+_coach_active: set[int] = set()
+_coach_refusing: set[int] = set()
+_refusal_send_slots = asyncio.Semaphore(_ASSISTANT_REFUSAL_WORKERS)
 
 
 def _coach_reply_parts(text: str | None) -> list[str]:
@@ -898,12 +907,14 @@ async def _reconcile_menu_schedule(result):
 
 def _record_coach_message(db, user_id, message, text, *, image_file_id=None, image_origin_id=None):
     if text or image_file_id:
-        db.execute(insert(ChatHistory).values(
+        recorded = db.execute(insert(ChatHistory).values(
             user_id=user_id, role="user", text=text,
             telegram_chat_id=message.chat.id, telegram_message_id=message.message_id,
             telegram_image_file_id=image_file_id,
             telegram_image_origin_id=image_origin_id,
-        ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message"))
+        ).on_conflict_do_nothing(constraint="uq_chat_history_telegram_message").returning(ChatHistory.id))
+        if recorded.scalar_one_or_none() is None:
+            return False
     log_user_event(
         db,
         user_id=user_id,
@@ -912,6 +923,7 @@ def _record_coach_message(db, user_id, message, text, *, image_file_id=None, ima
         source_operation_id=f"telegram:message:{message.chat.id}:{message.message_id}",
         context={"message_length": len(text)},
     )
+    return True
 
 
 def _telegram_reply_reference(message) -> ReplyReference | None:
@@ -923,7 +935,20 @@ def _telegram_reply_reference(message) -> ReplyReference | None:
     return None
 
 
-def _commit_text_ingress(message, text, *, image_file_id=None):
+@dataclass
+class _TextIngress:
+    user_id: int
+    submitted: menu_input.InputResult | None = None
+    screen: onboarding.SetupScreen | None = None
+    notice_required: bool = False
+    image: ImageReference | None = None
+    access: CoachIngressAccess | None = None
+    admission: assistant_metrics.Admission | None = None
+    setup_photo: bool = False
+    assistant_disabled: bool = False
+
+
+def _commit_text_ingress(message, text, *, received_at, image_file_id=None, coach_admitted=True):
     from app.privacy import notice_for_enrollment, NoticeRequired
     from app.plan_drafts.plan_builder_v5 import NoCandidatesError
     from app.plan_finalization import FinalizationError
@@ -935,18 +960,17 @@ def _commit_text_ingress(message, text, *, image_file_id=None):
             deployment, notice = notice_for_enrollment(db, user_id, enrollment, acknowledged=True)
         except NoticeRequired:
             db.commit()
-            return user_id, None, None, True, None, None
+            return _TextIngress(user_id, notice_required=True)
         ingress_access = CoachIngressAccess(user_id, deployment.id, notice.id, deployment.delivery_enabled)
+        ingress = _TextIngress(user_id, access=ingress_access, assistant_disabled=not deployment.assistant_enabled)
         if image_file_id:
             # A caption belongs to the Coach turn, never to an open menu field.
-            if derive_current_mode(db, user_id) is not CurrentMode.ONBOARDING:
-                _record_coach_message(db, user_id, message, text, image_file_id=image_file_id)
-            else:
-                ingress_access = None
+            ingress.setup_photo = derive_current_mode(db, user_id) is CurrentMode.ONBOARDING
+            if not ingress.setup_photo:
+                ingress.image = ImageReference(message.message_id, image_file_id)
+                _admit_text_ingress(db, ingress, user, message, text, received_at, coach_admitted)
             db.commit()
-            return user_id, None, None, False, ImageReference(message.message_id, image_file_id), ingress_access
-        screen = None
-        image = None
+            return ingress
         setup_row = user.onboarding_progress
         setup_duplicate = setup_row is not None and message.message_id <= setup_row.last_text_message_id
         try:
@@ -963,20 +987,64 @@ def _commit_text_ingress(message, text, *, image_file_id=None):
         if submitted is None:
             progress = onboarding.setup_progress(db, user)
             if progress is not None:
-                screen = onboarding.handle_text(user, progress, text)
+                ingress.screen = onboarding.handle_text(user, progress, text)
                 progress.last_text_message_id = message.message_id
             else:
-                if message.chat.type == "private" and message.chat.id == user.tg_id:
-                    image = read_image_reference(db, user, message.message_id, _telegram_reply_reference(message))
-                _record_coach_message(db, user_id, message, text, image_origin_id=image.message_id if image else None)
+                _admit_text_ingress(db, ingress, user, message, text, received_at, coach_admitted)
+        ingress.submitted = submitted
         db.commit()
-        return user_id, submitted, screen, False, image, ingress_access
+        return ingress
+
+
+def _admit_text_ingress(db, ingress, user, message, text, received_at, coach_admitted):
+    from app.db import AssistantTurn
+
+    if ingress.assistant_disabled:
+        return
+    admission = assistant_metrics.register_attempt(
+        db, user.id, message.message_id, received_at, admitted=coach_admitted, retire_abandoned=True,
+    )
+    ingress.admission = admission
+    if admission is None or admission.outcome != "processing":
+        return
+    attachment = ingress.image
+    if attachment is None:
+        ingress.image = read_image_reference(db, user, message.message_id, _telegram_reply_reference(message))
+    recorded = _record_coach_message(
+        db, user.id, message, text, image_file_id=attachment.file_id if attachment else None,
+        image_origin_id=ingress.image.message_id if ingress.image and attachment is None else None,
+    )
+    if not recorded:
+        # Existing messages from before the ledger migration retain their identity.
+        db.get(AssistantTurn, admission.turn_id).outcome = "duplicate"
+        ingress.admission = None
 
 
 @router.message(F.text, flags={"checks_enrollment_in_handler": True})
-@router.message(F.photo, flags={"checks_enrollment_in_handler": True})
-@router.message(F.document.mime_type.in_(IMAGE_MIME_TYPES), flags={"checks_enrollment_in_handler": True})
-async def on_text(message: Message, release_ingress=None):
+@router.message(F.photo, ~F.media_group_id, flags={"checks_enrollment_in_handler": True})
+@router.message(F.document.mime_type.in_(IMAGE_MIME_TYPES), ~F.media_group_id, flags={"checks_enrollment_in_handler": True})
+async def on_text(message: Message, release_ingress=None, release_polling_slot=None, polling_arrival=None):
+    if not message.from_user or message.chat.type != "private" or message.from_user.id != message.chat.id:
+        return
+    actor = message.from_user.id
+    admitted = actor not in _coach_active and len(_coach_active) < _COACH_WORKERS
+    if admitted:
+        _coach_active.add(actor)
+
+    def release_coach():
+        nonlocal admitted
+        if admitted:
+            _coach_active.remove(actor)
+            admitted = False
+
+    try:
+        arrival = polling_arrival or (datetime.now(timezone.utc), monotonic())
+        await _route_text(message, admitted, release_coach, release_ingress, release_polling_slot, arrival)
+    finally:
+        release_coach()
+
+
+async def _route_text(message, admitted, release_coach, release_ingress, release_polling_slot, arrival):
     from app.access import AccessDenied
 
     attachment = None
@@ -987,23 +1055,23 @@ async def on_text(message: Message, release_ingress=None):
             attachment = photos[-1]
         elif document and document.mime_type in IMAGE_MIME_TYPES:
             attachment = document
-    if attachment is not None and (
-        message.chat.type != "private" or not message.from_user or message.from_user.id != message.chat.id
-    ):
-        return
     text = (message.caption if attachment is not None else message.text) or ""
-    ingress_kwargs = {"image_file_id": attachment.file_id} if attachment is not None else {}
     try:
-        user_id, submitted, screen, notice_required, image, ingress_access = await run_db(
-            _commit_text_ingress, message, text, **ingress_kwargs,
+        ingress = await run_db(
+            _commit_text_ingress, message, text, received_at=arrival[0], coach_admitted=admitted,
+            image_file_id=attachment.file_id if attachment is not None else None,
         )
     except AccessDenied:
+        release_coach()
         await message.answer("Доступ зараз недоступний.")
         return
     except DBBusyError:
+        release_coach()
         await message.answer("Зараз багато запитів. Спробуй ще раз за кілька секунд.")
         return
-    if notice_required:
+    user_id = ingress.user_id
+    if ingress.notice_required:
+        release_coach()
         # Release ingress access locks before opening another DB session.
         if release_ingress is not None:
             release_ingress()
@@ -1013,37 +1081,134 @@ async def on_text(message: Message, release_ingress=None):
     if release_ingress is not None:
         release_ingress()
 
-    if submitted is not None:
+    if ingress.submitted is not None:
+        release_coach()
+        submitted = ingress.submitted
         hint = submitted.hint
         if submitted.effect is not None:
             hint = await _reconcile_menu_schedule(submitted.effect) or hint
         await _open_menu(message, message.from_user.id, submitted.route, hint=hint)
         return
-    if screen is not None:
-        await _send_setup_screen(message, user_id, screen)
+    if ingress.screen is not None:
+        release_coach()
+        await _send_setup_screen(message, user_id, ingress.screen)
         return
+    if ingress.setup_photo:
+        release_coach()
+        await _answer_coach(message, onboarding.FALLBACK)
+        return
+    if ingress.assistant_disabled:
+        release_coach()
+        await _send_assistant_refusal(message, _ASSISTANT_DISABLED_REPLY, release_polling_slot)
+        return
+    if ingress.admission is None:
+        return
+    trace = assistant_metrics.TurnTrace(arrival[1], ingress.admission.turn_id, SessionLocal)
+    token = assistant_metrics.current_turn.set(trace)
+    try:
+        if ingress.admission.outcome != "processing":
+            release_coach()
+            trace.result(ingress.admission.outcome, fallback=True)
+            refusal = _COACH_BUSY_REPLY
+            if ingress.admission.outcome == assistant_metrics.DAILY_USER_LIMIT:
+                refusal = "Добовий ліміт ходів із ШІ-асистентом вичерпано. Він оновиться о 00:00 UTC."
+            elif ingress.admission.outcome == "interrupted":
+                refusal = (
+                    "Результат попереднього звернення не підтверджено. Надішли нове повідомлення."
+                    if ingress.admission.provider_may_have_run
+                    else "Не вдалося обробити повідомлення. Надішли його ще раз."
+                )
+            await _send_assistant_refusal(message, refusal, release_polling_slot)
+            return
 
+        # The admitted turn has its own bound and remains tracked by the dispatcher.
+        if release_polling_slot is not None:
+            release_polling_slot()
+        await _run_coach_turn(message, text, ingress, attachment)
+    finally:
+        assistant_metrics.current_turn.reset(token)
+        try:
+            if ingress.admission.outcome == "interrupted":
+                await run_db(assistant_metrics.persist_interruption_notice, SessionLocal, ingress.admission.turn_id, trace)
+            else:
+                write = assistant_metrics.write_accounting if ingress.admission.outcome == "processing" else run_db
+                await write(assistant_metrics.persist_trace, SessionLocal, ingress.admission.turn_id, trace,
+                            assistant_metrics.ms_since(trace.started_at))
+        except Exception as exc:
+            logger.warning("assistant_metrics_write_failed type=%s", type(exc).__name__)
+
+
+async def _run_coach_turn(message, text, ingress, attachment):
+    image = ingress.image
     reference = _telegram_reply_reference(message)
-    coach_kwargs = {"ingress_access": ingress_access}
+    coach_kwargs = {"ingress_access": ingress.access}
     if reference is not None:
         coach_kwargs["reply_reference"] = reference
-    if image is None:
-        response = await handle_incoming_message(user_id, text, **coach_kwargs)
-    else:
-        if _coach_photo_slots.locked():
-            await message.answer("Зараз Coach обробляє багато фото. Спробуй ще раз за кілька секунд.")
-            return
+    if image is not None:
         coach_kwargs["load_image"] = partial(
             load_coach_image, message.bot, image.file_id, file_size=attachment.file_size if attachment else None,
         )
-        async with _coach_photo_slots:
-            response = await handle_incoming_message(user_id, text, **coach_kwargs)
+    response = await handle_incoming_message(ingress.user_id, text, **coach_kwargs)
     if not isinstance(response, dict) or "reply_text" not in response:
         raise RuntimeError("handle_incoming_message response must include reply_text")
     if image is None:
-        await _send_agent_response(message, user_id, response)
+        await _send_agent_response(message, ingress.user_id, response)
     else:
-        await _send_agent_response(message, user_id, response, plain_text=True, image_origin_id=image.message_id)
+        await _send_agent_response(message, ingress.user_id, response, plain_text=True, image_origin_id=image.message_id)
+
+
+@router.message(F.chat.type == "private")
+async def unsupported_input(message: Message):
+    await _answer_coach(message, "Надішли текст або одне зображення у форматі JPG, PNG чи WebP.")
+
+
+async def _send_assistant_refusal(message, text, release_polling_slot):
+    trace = assistant_metrics.current_turn.get()
+    actor = message.from_user.id
+    if actor in _coach_refusing:
+        if trace is not None:
+            trace.telegram_outcome = "refusal_coalesced"
+        return
+    # Keep at most one polling batch's worth of pending notices. Waiting and
+    # sending both release polling capacity and share one notice per actor.
+    if len(_coach_refusing) >= _ASSISTANT_REFUSAL_PENDING_LIMIT:
+        if trace is not None:
+            trace.telegram_outcome = "refusal_transport_busy"
+        return
+    _coach_refusing.add(actor)
+    try:
+        if release_polling_slot is not None:
+            release_polling_slot()
+        try:
+            async with asyncio.timeout(_COACH_SEND_TIMEOUT + 2):
+                await _refusal_send_slots.acquire()
+        except TimeoutError:
+            if trace is not None:
+                trace.telegram_outcome = "refusal_wait_timeout"
+            return
+        try:
+            await _answer_coach(message, text)
+        finally:
+            _refusal_send_slots.release()
+    finally:
+        _coach_refusing.remove(actor)
+
+
+async def _answer_coach(message, text, **options):
+    trace = assistant_metrics.current_turn.get()
+    try:
+        async with asyncio.timeout(_COACH_SEND_TIMEOUT):
+            sent = await message.answer(text, **options)
+    except (TimeoutError, TelegramAPIError) as exc:
+        if trace is not None:
+            trace.telegram_outcome = "timeout" if isinstance(exc, TimeoutError) else "send_error"
+        logger.warning("assistant_telegram_send_failed type=%s", type(exc).__name__)
+        return None
+    if trace is not None:
+        trace.telegram_outcome = "acknowledged"
+        trace.telegram_ack_ms = assistant_metrics.ms_since(trace.started_at)
+    return sent
+
 
 async def _send_setup_screen(message, user_id, screen):
     from app.access import outbound_claim
@@ -1291,21 +1456,20 @@ async def _send_agent_response(
     parts = _coach_reply_parts(response.get("reply_text"))
     # A split can cross a markup delimiter. Deliver split replies as plain text.
     send_options = {"parse_mode": None} if plain_text or len(parts) > 1 else {}
-    chat_id = message.chat.id
-    send_lock = _coach_send_locks.get(chat_id)
-    if send_lock is None:
-        send_lock = asyncio.Lock()
-        _coach_send_locks[chat_id] = send_lock
-    # The single polling writer groups only Coach sends in this chat.
-    async with send_lock:
-        if await run_db(outbound_claim, user_id) is None:
-            await message.answer("Доступ зараз недоступний.")
+    if await run_db(outbound_claim, user_id, assistant=True) is None:
+        await _answer_coach(message, "Доступ зараз недоступний.")
+        trace = assistant_metrics.current_turn.get()
+        if trace is not None:
+            trace.telegram_outcome = "access_blocked"
+            trace.telegram_ack_ms = None
+        return
+    for part in parts:
+        sent_message = await _answer_coach(message, part, **send_options)
+        if sent_message is None:
             return
-        for part in parts:
-            sent_message = await message.answer(part, **send_options)
-            if not await run_db(save_reply, part, sent_message):
-                return
-            await session_memory.append_message(user_id, "assistant", part)
+        if not await run_db(save_reply, part, sent_message):
+            return
+        await session_memory.append_message(user_id, "assistant", part)
 
 
 __all__ = ["bot", "dp", "router"]

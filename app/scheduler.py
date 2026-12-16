@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pytz
-from sqlalchemy import and_, case, func, or_, text as sql_text, tuple_
+from sqlalchemy import and_, case, event, func, inspect, or_, text as sql_text, tuple_
+from sqlalchemy.orm import Session
 from apscheduler.executors.pool import ThreadPoolExecutor as SchedulerExecutor
 from apscheduler.jobstores.memory import MemoryJobStore
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -110,6 +111,7 @@ def init_scheduler():
         "stuck_schedule_adj_check",
         "ignored_check",
         "scheduled_delivery_recovery",
+        "plan_schedule_recovery",
     ):
         try:
             scheduler.remove_job(retired_job_id)
@@ -124,15 +126,13 @@ def init_scheduler():
     if scheduler is _application_scheduler:
         for moved in ("expire_steps", "plan_completion_check", "privacy_maintenance"):
             remove_job(moved)
-        scheduler.add_job("app.scheduler:dispatch_plan_schedule_recovery", "interval", seconds=1,
-                          id="plan_schedule_recovery", jobstore="maintenance", max_instances=1,
-                          coalesce=True, replace_existing=True)
     maintenance = {"jobstore": "maintenance"} if scheduler is _application_scheduler else {}
     privacy_timing = {**maintenance, "next_run_time": datetime.now(timezone.utc)} if maintenance else {}
     scheduler.add_job("app.scheduler:expire_overdue_steps", "interval", seconds=30, id="expire_steps", replace_existing=True, max_instances=1, **maintenance)
     scheduler.add_job("app.scheduler:check_plan_completions", "cron", hour=10, minute=30, id="plan_completion_check", replace_existing=True, max_instances=1, **maintenance)
     scheduler.add_job("app.scheduler:run_privacy_maintenance", "interval", minutes=5, id="privacy_maintenance", replace_existing=True, max_instances=1, **privacy_timing)
     scheduler.resume()
+    _arm_schedule_recovery(datetime.now(timezone.utc))
 
 
 def shutdown_scheduler():
@@ -970,12 +970,12 @@ def send_daily_pulse():
                         if not user or not user.profile:
                             return
                         tg_id = user.tg_id
-                        persona = user.profile.coach_persona
+                        persona = user.profile.assistant_persona
                         sent_indices = list(user.profile.pulse_sent_indices or [])
 
                     # Lightweight proxy — no ORM, no session
                     class _ProfileProxy:
-                        coach_persona = persona
+                        assistant_persona = persona
                         pulse_sent_indices = sent_indices
 
                     # Phase 2: LLM call — outside DB session
@@ -1503,7 +1503,7 @@ def _lane_capacity(lock, inflight):
         return max(0, _COMPLETION_WORKERS - len(inflight)), tuple(inflight)
 
 
-def _submit_lane(executor, lock, inflight, key, work, *args, wake_completion=True, limit=_COMPLETION_WORKERS):
+def _submit_lane(executor, lock, inflight, key, work, *args, wake_completion=True, limit=_COMPLETION_WORKERS, on_finished=None):
     with lock:
         if key in inflight or len(inflight) >= limit:
             return False
@@ -1527,6 +1527,8 @@ def _submit_lane(executor, lock, inflight, key, work, *args, wake_completion=Tru
                 enable_completion_recovery()
             except Exception:
                 logger.exception('Completion recovery wake failed key=%s', key)
+        if on_finished is not None:
+            on_finished()
 
     future.add_done_callback(finished)
     return True
@@ -1535,6 +1537,98 @@ def _submit_lane(executor, lock, inflight, key, work, *args, wake_completion=Tru
 _schedule_repair_workers = ThreadPoolExecutor(max_workers=_COMPLETION_WORKERS, thread_name_prefix="schedule-repair")
 _schedule_repair_lock = Lock()
 _schedule_repair_inflight: set[int] = set()
+_SCHEDULE_WAKE = "plan_schedule_recovery_wake"
+_schedule_recovery_due: datetime | None = None
+_schedule_recovery_alarm: asyncio.TimerHandle | None = None
+_schedule_recovery_task: asyncio.Task | None = None
+
+
+def _arm_schedule_recovery(when):
+    loop = _event_loop
+    if scheduler is not _application_scheduler or not scheduler.running or loop is None:
+        return
+    try:
+        loop.call_soon_threadsafe(_request_schedule_recovery, when)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
+def _request_schedule_recovery(when):
+    global _schedule_recovery_due, _schedule_recovery_alarm
+    if _schedule_recovery_due is not None and _schedule_recovery_due <= when:
+        return
+    _schedule_recovery_due = when
+    if _schedule_recovery_task is not None:
+        return
+    if _schedule_recovery_alarm is not None:
+        _schedule_recovery_alarm.cancel()
+    delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    _schedule_recovery_alarm = asyncio.get_running_loop().call_later(delay, _start_schedule_recovery)
+
+
+def _start_schedule_recovery():
+    global _schedule_recovery_task, _schedule_recovery_due, _schedule_recovery_alarm
+    _schedule_recovery_due = _schedule_recovery_alarm = None
+    _schedule_recovery_task = asyncio.create_task(_run_schedule_recovery_alarm())
+
+
+@event.listens_for(Session, "after_flush")
+def _remember_schedule_recovery(db, _context):
+    if scheduler is not _application_scheduler or not scheduler.running:
+        return
+    for changes in (db.new, db.dirty):
+        for plan in changes:
+            if (isinstance(plan, AIPlan) and plan.schedule_reconcile_at is not None
+                    and inspect(plan).attrs.schedule_reconcile_at.history.has_changes()):
+                transaction = db.get_nested_transaction() or db.get_transaction()
+                wake = db.info.setdefault(_SCHEDULE_WAKE, {})
+                when = _to_utc(plan.schedule_reconcile_at)
+                wake[transaction] = min(wake.get(transaction, when), when)
+
+
+@event.listens_for(Session, "after_commit")
+def _wake_committed_schedule_recovery(db):
+    wake = db.info.get(_SCHEDULE_WAKE)
+    if not wake:
+        return
+    transaction = db.get_nested_transaction() or db.get_transaction()
+    when = wake.pop(transaction, None)
+    if when is None:
+        return
+    if transaction.parent is not None:
+        wake[transaction.parent] = min(wake.get(transaction.parent, when), when)
+        return
+    # Give the normal post-commit scheduling path a chance to clear the marker.
+    _arm_schedule_recovery(max(when, datetime.now(timezone.utc) + timedelta(seconds=1)))
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _discard_schedule_recovery(db, transaction):
+    wake = db.info.get(_SCHEDULE_WAKE)
+    if wake is not None:
+        wake.pop(transaction, None)
+        if not wake:
+            db.info.pop(_SCHEDULE_WAKE, None)
+
+
+def _schedule_repair_finished():
+    _arm_schedule_recovery(datetime.now(timezone.utc))
+
+
+async def _run_schedule_recovery_alarm():
+    global _schedule_recovery_task, _schedule_recovery_due
+    try:
+        next_wake = await asyncio.to_thread(dispatch_plan_schedule_recovery)
+    except Exception:
+        logger.exception("Unable to read pending plan schedule repairs")
+        next_wake = datetime.now(timezone.utc) + timedelta(seconds=30)
+    finally:
+        _schedule_recovery_task = None
+        pending_wake, _schedule_recovery_due = _schedule_recovery_due, None
+    times = [when for when in (next_wake, pending_wake) if when is not None]
+    if times:
+        _request_schedule_recovery(min(times))
 
 
 def dispatch_plan_schedule_recovery():
@@ -1546,8 +1640,9 @@ def dispatch_plan_schedule_recovery():
     claimed = []
     owners = set(inflight)
     with SessionLocal() as db:
-        candidates = (db.query(AIPlan).filter(AIPlan.schedule_reconcile_at <= now,
-            ~AIPlan.user_id.in_(inflight)).order_by(AIPlan.schedule_reconcile_at, AIPlan.id)
+        pending = (db.query(AIPlan).filter(AIPlan.schedule_reconcile_at.is_not(None),
+            ~AIPlan.user_id.in_(inflight)).order_by(AIPlan.schedule_reconcile_at, AIPlan.id))
+        candidates = (pending.filter(AIPlan.schedule_reconcile_at <= now)
             .limit(capacity * 4).with_for_update(skip_locked=True).all())
         for plan in candidates:
             if plan.user_id in owners:
@@ -1557,12 +1652,18 @@ def dispatch_plan_schedule_recovery():
             claimed.append((plan.user_id, plan.id, plan.schedule_switch_source, plan.total_days))
             if len(claimed) == capacity:
                 break
-        if claimed:
-            db.commit()
+        if not claimed:
+            earliest = pending.with_entities(AIPlan.schedule_reconcile_at).limit(1).scalar()
+            # A due marker skipped by SKIP LOCKED may still be held by another
+            # transaction. Retry only while that durable obligation exists.
+            if earliest is not None:
+                return max(earliest, now + timedelta(seconds=15)) if earliest <= now else earliest
+            return None
+        db.commit()
     for user_id, plan_id, switch_source, total_days in claimed:
         _submit_lane(_schedule_repair_workers, _schedule_repair_lock, _schedule_repair_inflight,
                      user_id, _repair_plan_schedule, user_id, plan_id, switch_source, total_days,
-                     wake_completion=False)
+                     wake_completion=False, on_finished=_schedule_repair_finished)
 
 
 def _repair_plan_schedule(user_id, plan_id, switch_source, total_days):

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Dict, List, Literal, Optional
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -22,12 +23,14 @@ from app.db import (
     AIPlanStep,
     PlanLifecycleOperation,
     ChatHistory,
+    Deployment,
     SessionLocal,
     User,
     UserEvent,
     OnboardingProgress,
 )
 from app.logging.router_logging import log_metric
+from app import assistant_metrics
 from app.session_memory import SessionMemory
 from app.ux.persona import get_persona
 from app.workers.assistant_agent import (
@@ -149,19 +152,6 @@ async def get_stm_history(user_id: int) -> List[Dict[str, str]]:
     """Only retained durable conversation may enter the AI assistant context."""
     return [{"role":item['role'], "content":item['text']}
         for item in await session_memory.get_recent_messages(user_id)]
-
-
-def _temporal_context(local_now: datetime) -> str:
-    hour = local_now.hour
-    if 5 <= hour < 12:
-        period = "Morning"
-    elif 12 <= hour < 17:
-        period = "Afternoon"
-    elif 17 <= hour < 22:
-        period = "Evening"
-    else:
-        period = "Night"
-    return local_now.strftime(f"%A, %H:%M ({period})")
 
 
 def _assistant_plan_facts(db: Session, user: User) -> dict:
@@ -329,7 +319,7 @@ def _build_user_context_db(
             **facts,
             "message_text": message_text,
             "short_term_history": stm_history,
-            "temporal_context": _temporal_context(now.astimezone(tz)),
+            "temporal_context": now.astimezone(tz).isoformat(timespec="minutes"),
             "access": access,
             "pending_action": pending,
             "current_day": None,
@@ -382,6 +372,10 @@ def _build_user_context_db(
                     "next_reminder_at": None,
                 }
             context["completion_context"] = _build_idle_finished_context(db, user_id)
+        # Read the bound deployment at the end of context preparation. The
+        # operator's committed switch wins over a snapshot from Telegram ingress.
+        if not db.scalar(select(Deployment.assistant_enabled).where(Deployment.id == access[0])):
+            raise AccessDenied()
         from app.privacy_notice_cache import commit_read_check
         commit_read_check(db)
     return context
@@ -716,6 +710,10 @@ async def _execute_assistant_tool(user_id: int, tool_call: dict, context: dict, 
     ):
         return _CoachReceipt("rejected", _INVALID_ASSISTANT_ACTION_REPLY)
 
+    trace = assistant_metrics.current_turn.get()
+    if trace is not None:
+        trace.tool_decision_ms = assistant_metrics.ms_since(trace.started_at)
+
     from app.privacy import NoticeRequired
 
     def recheck(db: Session, enrollment=None, *, after_evening_save: bool = False) -> bool | None:
@@ -730,6 +728,8 @@ async def _execute_assistant_tool(user_id: int, tool_call: dict, context: dict, 
                 deployment, notice = notice_for_enrollment(db, user_id, enrollment, acknowledged=True)
             else:
                 deployment, notice = pinned_notice(db, user_id, acknowledged=True)
+            if deployment.assistant_enabled is False:
+                raise AccessDenied()
             access = (deployment.id, notice.id)
         live = _assistant_plan_facts(db, db.get(User, user_id))
         identity = ("current_mode", "runtime_plan_id", "runtime_plan_version", "runtime_plan_type")
@@ -1183,7 +1183,11 @@ async def handle_incoming_message(
     - returns reply; the Telegram send boundary records delivered assistant memory
     """
 
-    def _finalize_reply(text: str) -> Dict[str, Any]:
+    trace = assistant_metrics.current_turn.get()
+
+    def _finalize_reply(text: str, outcome: str = "unavailable", *, fallback: bool = True) -> Dict[str, Any]:
+        if trace is not None:
+            trace.result(outcome, fallback=fallback)
         return {"reply_text": text}
 
     from app.privacy import NoticeRequired, pinned_notice
@@ -1192,6 +1196,8 @@ async def handle_incoming_message(
         def authorize_standalone_turn():
             with SessionLocal() as db:
                 deployment, notice = pinned_notice(db, user_id, acknowledged=True)
+                if deployment.assistant_enabled is False:
+                    raise AccessDenied()
                 from app.privacy_notice_cache import commit_read_check
                 is_setup = derive_current_mode(db, user_id) is CurrentMode.ONBOARDING
                 access = CoachIngressAccess(user_id, deployment.id, notice.id, deployment.delivery_enabled)
@@ -1220,7 +1226,7 @@ async def handle_incoming_message(
     if load_image is None or (image_data_url is not None and message_text):
         await session_memory.append_message(user_id, "user", message_text)
 
-    # Only photo turns cross a fresh access boundary after downloading media.
+    # Reauthorize notice and access for photos after downloading media.
     try:
         context_payload = await build_user_context(
             user_id, message_text, reply_reference=reply_reference,
@@ -1235,50 +1241,71 @@ async def handle_incoming_message(
     if context_payload.get("current_mode") == CurrentMode.ONBOARDING.value:
         return _finalize_reply(SETUP_FALLBACK)
 
+    if trace is not None:
+        context_payload["current_message_recorded"] = True
+
     # Photo analysis does not authorize account or plan operations.
     offered_tools = assistant_tools(context_payload) if load_image is None else []
     image_kwargs = {"image_data_url": image_data_url} if image_data_url is not None else {}
+    if trace is not None:
+        # Mark the provider attempt only after slow input and context work.
+        # A crash before this boundary leaves no charge or reservation behind.
+        try:
+            reservation = await run_db(
+                assistant_metrics.reserve_provider_call, trace.session_factory,
+                trace.turn_id, settings.AI_ASSISTANT_MODEL, deployment_id=context_payload["access"][0],
+            )
+        except AccessDenied:
+            return _finalize_reply(_ACCESS_DENIED_REPLY)
+        except Exception as exc:
+            logger.warning("assistant_budget_unavailable type=%s", type(exc).__name__)
+            return _finalize_reply(_ASSISTANT_UNAVAILABLE, "budget_unavailable")
+        if reservation is None:
+            return _finalize_reply(_ASSISTANT_UNAVAILABLE, "cost_breaker")
+        trace.budget_day, trace.reserved_microusd = reservation
+
     try:
         worker_result = await assistant_agent(context_payload, available_tools=offered_tools, **image_kwargs)
     except Exception as exc:
         logger.warning("coach_turn_unavailable type=%s", type(exc).__name__)
         return _finalize_reply(_ASSISTANT_UNAVAILABLE)
+    finally:
+        if trace is not None and trace.calls:
+            try:
+                await assistant_metrics.write_accounting(assistant_metrics.settle_provider_call, trace)
+                trace.reservation_settled = True
+            except Exception as exc:
+                # The final turn write can reconcile the same reservation once.
+                logger.warning("assistant_accounting_write_failed type=%s", type(exc).__name__)
+    call = trace.calls[-1] if trace is not None and trace.calls else {}
+    provider_outcome = call.get("outcome")
     if worker_result.get("reply_type") == "invalid_tool_call":
-        return _finalize_reply(_INVALID_ASSISTANT_ACTION_REPLY)
+        return _finalize_reply(_INVALID_ASSISTANT_ACTION_REPLY, "tool_rejected")
+    if worker_result.get("reply_type") == "error":
+        return _finalize_reply(_ASSISTANT_UNAVAILABLE, provider_outcome or "provider_error")
 
     reply_text = str(worker_result.get("reply_text") or "")
     error_payload = worker_result.get("error")
     if error_payload is not None:
-        if error_payload.get("code") == "CONTRACT_MISMATCH":
-            log_metric(
-                "plan_contract_mismatch",
-                extra={"user_id": user_id, "agent": "coach"},
-            )
-        log_metric(
-            "plan_agent_error",
-            extra={
-                "timestamp": datetime.utcnow().isoformat(),
-                "user_id": user_id,
-                "agent": "coach",
-                "error": error_payload,
-            },
-        )
-        logger.warning(
-            "[PLAN_AGENT] Error payload received for user %s (agent=coach): %s",
-            user_id,
-            error_payload,
-        )
-        return _finalize_reply(reply_text or _ASSISTANT_UNAVAILABLE)
+        logger.warning("assistant_agent_error contract_mismatch=%s", error_payload.get("code") == "CONTRACT_MISMATCH")
+        return _finalize_reply(reply_text or _ASSISTANT_UNAVAILABLE, "agent_error")
 
     raw_tool_call = worker_result.get("tool_call")
     if raw_tool_call is not None:
         if not isinstance(raw_tool_call, dict):
-            return _finalize_reply(_INVALID_ASSISTANT_ACTION_REPLY)
+            return _finalize_reply(_INVALID_ASSISTANT_ACTION_REPLY, "tool_rejected")
         try:
             receipt = await _execute_assistant_tool(user_id, raw_tool_call, context_payload, offered_tools)
         except Exception as exc:
             logger.warning("coach_tool_outcome_unavailable type=%s", type(exc).__name__)
-            return _finalize_reply(_UNKNOWN_TOOL_OUTCOME)
-        return _finalize_reply(receipt.fallback)
+            return _finalize_reply(_UNKNOWN_TOOL_OUTCOME, "backend_error")
+        finally:
+            if trace is not None and trace.tool_decision_ms is not None:
+                trace.backend_ms = max(0, assistant_metrics.ms_since(trace.started_at) - trace.tool_decision_ms)
+        return _finalize_reply(receipt.fallback, f"tool_{receipt.status}", fallback=receipt.status not in ("confirmed", "needs_input"))
 
-    return _finalize_reply(reply_text or _ASSISTANT_UNAVAILABLE)
+    if provider_outcome == "incomplete":
+        return _finalize_reply(reply_text or _ASSISTANT_UNAVAILABLE, "incomplete")
+    if reply_text:
+        return _finalize_reply(reply_text, "answered", fallback=False)
+    return _finalize_reply(_ASSISTANT_UNAVAILABLE, "provider_empty" if provider_outcome == "completed" else "provider_error")

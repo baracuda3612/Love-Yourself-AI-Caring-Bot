@@ -1,5 +1,6 @@
 """The first provider response selects work; the second can only voice evidence."""
 
+import asyncio
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -15,6 +16,37 @@ from test_exercise_context_keyboard_cleanup import coach_db
 
 def text_response(text):
     return SimpleNamespace(output_text=text, status="completed", output=[])
+
+
+async def test_busy_notice_waits_for_transport_without_holding_polling_slot(monkeypatch):
+    monkeypatch.setattr(telegram, "_ASSISTANT_REFUSAL_PENDING_LIMIT", 2)
+    monkeypatch.setattr(telegram, "_refusal_send_slots", asyncio.Semaphore(1))
+    first_sending = asyncio.Event()
+    resume_send = asyncio.Event()
+    waiting_released = asyncio.Event()
+    sent = []
+
+    async def send_notice(actor, release_slot=None):
+        async def answer(text):
+            assert text == telegram._COACH_BUSY_REPLY
+            sent.append(actor)
+            if actor == 1:
+                first_sending.set()
+                await resume_send.wait()
+
+        message = SimpleNamespace(from_user=SimpleNamespace(id=actor), answer=answer)
+        await telegram._send_assistant_refusal(message, telegram._COACH_BUSY_REPLY, release_slot)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(send_notice(1))
+        await first_sending.wait()
+        tasks.create_task(send_notice(2, waiting_released.set))
+        await waiting_released.wait()
+        await send_notice(2)  # The notice for this chat is already pending.
+        await send_notice(3)  # The pending limit protects further ingress.
+        assert sent == [1]
+        resume_send.set()
+    assert sent == [1, 2]
 
 
 async def test_confirmed_status_replies_after_one_model_pass(chat, monkeypatch):
@@ -149,7 +181,7 @@ async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome
             await telegram._send_agent_response(message, 1, response)
     else:
         await telegram._send_agent_response(message, 1, response)
-    claim.assert_called_once_with(1)
+    claim.assert_called_once_with(1, assistant=True)
     require_access.assert_not_called()
     assert answer.await_count == (1 if outcome == "account_deleted" else 2)
     expected = {

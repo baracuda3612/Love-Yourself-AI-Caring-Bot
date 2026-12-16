@@ -106,7 +106,7 @@ def require_access(db, user_id, *, delivery=False, now=None, locked_user=None):
     return enrollment
 
 
-def outbound_claim(user_id, *, delivery=False):
+def outbound_claim(user_id, *, delivery=False, assistant=False):
     """One fresh access snapshot before non-durable conversational/pulse I/O.
 
     This read makes no related mutation, so one statement supplies a coherent
@@ -117,7 +117,7 @@ def outbound_claim(user_id, *, delivery=False):
     with SessionLocal() as db:
         return db.execute(select(func.now()).select_from(User).where(
             User.id == user_id, User.is_active.is_(True),
-            access_predicate(User.id, delivery=delivery),
+            access_predicate(User.id, delivery=delivery, assistant=assistant),
         )).scalar_one_or_none()
 
 
@@ -129,7 +129,7 @@ def may_access(db, user_id, *, delivery=False):
         return False
 
 
-def access_predicate(user_id, *, delivery=False):
+def access_predicate(user_id, *, delivery=False, assistant=False):
     """Current SQL authority; durable send/mutation claims additionally lock."""
     at = func.now()
     statement = select(DeploymentEnrollment.id).join(AccessEntitlement,
@@ -143,6 +143,8 @@ def access_predicate(user_id, *, delivery=False):
         or_(Deployment.ends_at.is_(None), Deployment.ends_at > at))
     if delivery:
         statement = statement.where(Deployment.delivery_enabled.is_(True))
+    if assistant:
+        statement = statement.where(Deployment.assistant_enabled.is_(True))
     return exists(statement)
 
 
@@ -502,3 +504,13 @@ def set_deployment_controls(db, *, deployment_id, enrollment_open, delivery_enab
     db.flush()
     # A repeated "enabled" operator request can re-arm a lost post-commit wake.
     return delivery_enabled
+
+
+def set_assistant_enabled(db, *, deployment_id, enabled, operator):
+    if type(deployment_id) is not int or type(enabled) is not bool:
+        raise AccessDenied()
+    deployment = lock_deployment(db, deployment_id, require_active_period=False)
+    deployment.assistant_enabled = enabled
+    audit_admin(db, deployment_id, operator, 'controls', target_id=int(enabled))
+    db.flush()
+    return enabled

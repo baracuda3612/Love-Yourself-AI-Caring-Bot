@@ -38,7 +38,7 @@ def retained_session(db):
 
 @pytest.mark.parametrize('terminal',['completed','skipped'])
 async def test_coach_context_is_owned_and_receipt_proven(db,monkeypatch,terminal):
-    from app import orchestrator, telegram
+    from app import access, orchestrator, telegram
     user,plan,step = active_step(db)
     assert current_exercise_context(db,user.id,plan.id) is None
     step.tg_message_id=77; db.flush()
@@ -52,7 +52,8 @@ async def test_coach_context_is_owned_and_receipt_proven(db,monkeypatch,terminal
     assert current_exercise_context(db,user.id,plan.id+1000) is None
     monkeypatch.setattr(orchestrator,'SessionLocal',lambda:retained_session(db))
     monkeypatch.setattr(orchestrator,'get_stm_history',AsyncMock(return_value=[]))
-    monkeypatch.setattr(orchestrator,'_assistant_access',lambda *_: ((1, 1), True))
+    deployment_id = access.require_access(db, user.id).deployment_id
+    monkeypatch.setattr(orchestrator,'_assistant_access',lambda *_: ((deployment_id, 1), True))
     monkeypatch.setattr(orchestrator.session_memory,'get_pending_action',AsyncMock(return_value=None))
     payload = await orchestrator.build_user_context(user.id,'Як виконати вправу?')
     assert payload['current_exercise_context']['steps'] == context['steps']

@@ -143,7 +143,13 @@ class Settings:
     TZ: str = "Europe/Kyiv"
     MODEL: str = "gpt-5-mini"
     PLAN_MODEL: str = "gpt-4.1-mini"
-    COACH_MODEL: str = "gpt-6.2-sol"
+    AI_ASSISTANT_MODEL: str = "gpt-6.2-sol"
+    AI_ASSISTANT_MINUTE_LIMIT: int = 30
+    AI_ASSISTANT_HOUR_LIMIT: int = 300
+    AI_ASSISTANT_DAILY_USER_CALL_LIMIT: int = 0
+    AI_ASSISTANT_DAILY_CALL_LIMIT: int = 1000
+    AI_ASSISTANT_DAILY_BUDGET_CENTS: int = 5000
+    AI_ASSISTANT_CALL_RESERVE_CENTS: int = 1100
     MAX_TOKENS: int = 300
     TEMPERATURE: float = 0.7
     REDIS_URL: str = ""
@@ -236,6 +242,18 @@ class Settings:
 
         admin_ids = _admin_ids(source.get("ADMIN_IDS"), errors)
         max_tokens = _integer(source, "MAX_TOKENS", 300, 1, 32768, errors)
+        assistant_minute_limit = _integer(source, "AI_ASSISTANT_MINUTE_LIMIT", 30, 1, 300, errors)
+        assistant_hour_limit = _integer(source, "AI_ASSISTANT_HOUR_LIMIT", 300, 1, 3000, errors)
+        if assistant_minute_limit > assistant_hour_limit:
+            errors.append("AI_ASSISTANT_MINUTE_LIMIT must not exceed AI_ASSISTANT_HOUR_LIMIT")
+        assistant_daily_user_call_limit = _integer(
+            source, "AI_ASSISTANT_DAILY_USER_CALL_LIMIT", 0, 0, 1_000_000, errors,
+        )
+        assistant_daily_call_limit = _integer(source, "AI_ASSISTANT_DAILY_CALL_LIMIT", 1000, 1, 1_000_000, errors)
+        assistant_daily_budget = _integer(source, "AI_ASSISTANT_DAILY_BUDGET_CENTS", 5000, 1, 10_000_000, errors)
+        assistant_call_reserve = _integer(source, "AI_ASSISTANT_CALL_RESERVE_CENTS", 1100, 1, 1_000_000, errors)
+        if assistant_call_reserve > assistant_daily_budget:
+            errors.append("AI_ASSISTANT_CALL_RESERVE_CENTS must not exceed AI_ASSISTANT_DAILY_BUDGET_CENTS")
         temperature = _floating(source, "TEMPERATURE", 0.7, 0.0, 2.0, errors)
         port = _integer(source, "PORT", 8000, 1, 65535, errors)
         access_secret = source.get("ACCESS_TOKEN_SECRET", "local-access-secret-not-for-deployment").strip()
@@ -276,7 +294,15 @@ class Settings:
             MODEL=source.get("MODEL", "gpt-5-mini").strip() or "gpt-5-mini",
             PLAN_MODEL=source.get("PLAN_MODEL", "gpt-4.1-mini").strip()
             or "gpt-4.1-mini",
-            COACH_MODEL=source.get("COACH_MODEL", "").strip() or cls.COACH_MODEL,
+            AI_ASSISTANT_MODEL=(source.get("AI_ASSISTANT_MODEL", "").strip()
+                                or source.get("COACH_MODEL", "").strip()
+                                or cls.AI_ASSISTANT_MODEL),
+            AI_ASSISTANT_MINUTE_LIMIT=assistant_minute_limit,
+            AI_ASSISTANT_HOUR_LIMIT=assistant_hour_limit,
+            AI_ASSISTANT_DAILY_USER_CALL_LIMIT=assistant_daily_user_call_limit,
+            AI_ASSISTANT_DAILY_CALL_LIMIT=assistant_daily_call_limit,
+            AI_ASSISTANT_DAILY_BUDGET_CENTS=assistant_daily_budget,
+            AI_ASSISTANT_CALL_RESERVE_CENTS=assistant_call_reserve,
             MAX_TOKENS=max_tokens,
             TEMPERATURE=temperature,
             REDIS_URL=redis_url,
@@ -312,7 +338,7 @@ ADMIN_IDS = settings.ADMIN_IDS
 TZ = settings.TZ
 MODEL = settings.MODEL
 PLAN_MODEL = settings.PLAN_MODEL
-COACH_MODEL = settings.COACH_MODEL
+AI_ASSISTANT_MODEL = settings.AI_ASSISTANT_MODEL
 MAX_TOKENS = settings.MAX_TOKENS
 TEMPERATURE = settings.TEMPERATURE
 DATABASE_URL = settings.DATABASE_URL

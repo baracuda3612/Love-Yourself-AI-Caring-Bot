@@ -85,7 +85,7 @@ async def test_setup_text_bypasses_coach_and_history(monkeypatch):
     send = AsyncMock()
     monkeypatch.setattr(telegram, "SessionLocal", lambda: nullcontext(db))
     monkeypatch.setattr(telegram, "_ensure_user", lambda *_, **_kwargs: (user, None))
-    deployment = SimpleNamespace(id=1, delivery_enabled=True)
+    deployment = SimpleNamespace(id=1, delivery_enabled=True, assistant_enabled=True)
     monkeypatch.setattr(privacy, "notice_for_enrollment", Mock(return_value=(deployment, SimpleNamespace(id=1))))
     monkeypatch.setattr(telegram.menu_input, "handle_text", Mock(return_value=None))
     db.begin_nested.return_value = nullcontext()
@@ -93,7 +93,8 @@ async def test_setup_text_bypasses_coach_and_history(monkeypatch):
     monkeypatch.setattr(telegram, "handle_incoming_message", coach)
     monkeypatch.setattr(telegram, "_send_setup_screen", send)
 
-    message = SimpleNamespace(from_user=SimpleNamespace(id=1), text="сторонній текст", message_id=5)
+    message = SimpleNamespace(from_user=SimpleNamespace(id=1), text="сторонній текст", message_id=5,
+                              chat=SimpleNamespace(type="private", id=1))
     await telegram.on_text(message)
 
     coach.assert_not_awaited()

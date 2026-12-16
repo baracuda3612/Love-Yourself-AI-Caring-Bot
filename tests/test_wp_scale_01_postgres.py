@@ -571,8 +571,6 @@ def test_busy_timer_executor_keeps_excess_jobs_in_persistent_store(engine, monke
 
 
 async def test_format_and_calendar_recover_exact_jobs_without_replaying_user_action(engine, monkeypatch):
-    from time import monotonic
-
     from app import lifecycle, scheduler
     from tests.test_wp_03_5_postgres_completion import source_plan
 
@@ -585,16 +583,16 @@ async def test_format_and_calendar_recover_exact_jobs_without_replaying_user_act
     )
     jobs.start(paused=True)
     monkeypatch.setattr(scheduler, "scheduler", jobs)
+    monkeypatch.setattr(scheduler, "_application_scheduler", jobs)
+    monkeypatch.setattr(scheduler, "_event_loop", asyncio.get_running_loop())
 
     async def repair(plan_id):
-        deadline = monotonic() + 3
-        while True:
-            await asyncio.to_thread(scheduler.dispatch_plan_schedule_recovery)
-            with factory() as db:
-                if db.get(models.AIPlan, plan_id).schedule_reconcile_at is None:
-                    return
-            assert monotonic() < deadline
-            await asyncio.sleep(0.02)
+        async with asyncio.timeout(6):
+            while True:
+                with factory() as db:
+                    if db.get(models.AIPlan, plan_id).schedule_reconcile_at is None:
+                        return
+                await asyncio.sleep(0.02)
 
     try:
         with factory.begin() as db:
@@ -622,10 +620,11 @@ async def test_format_and_calendar_recover_exact_jobs_without_replaying_user_act
             initial = {scheduler._generate_step_job_id(step): step.scheduled_for
                        for day in plan.days for step in day.steps}
             assert {job.id: job.next_run_time for job in jobs.get_jobs()} == initial
-            calendar = lifecycle.change_schedule_calendar(
-                db, user_id=user_id, plan_id=new_id, plan_version=plan.version,
-                source_operation_id="scale:calendar", active_days=["MON", "WED", "FRI"],
-            )
+            with db.begin_nested():
+                calendar = lifecycle.change_schedule_calendar(
+                    db, user_id=user_id, plan_id=new_id, plan_version=plan.version,
+                    source_operation_id="scale:calendar", active_days=["MON", "WED", "FRI"],
+                )
             assert calendar.details["updated_step_ids"]
             expected = {scheduler._generate_step_job_id(step): step.scheduled_for
                         for day in plan.days for step in day.steps}
@@ -633,6 +632,11 @@ async def test_format_and_calendar_recover_exact_jobs_without_replaying_user_act
         assert {job.id: job.next_run_time for job in jobs.get_jobs()} == initial
         await repair(new_id)
         assert {job.id: job.next_run_time for job in jobs.get_jobs()} == expected
+        async with asyncio.timeout(3):
+            while (scheduler._schedule_repair_inflight or scheduler._schedule_recovery_task is not None
+                   or scheduler._schedule_recovery_alarm is not None):
+                await asyncio.sleep(0.02)
+        assert scheduler._schedule_recovery_due is None
         with factory() as db:
             receipts = db.query(models.PlanLifecycleOperation).filter(
                 models.PlanLifecycleOperation.user_id == user_id,

@@ -238,9 +238,10 @@ async def test_polling_menu_opens_while_same_actors_coach_reply_waits(monkeypatc
             return updates
         await asyncio.Future()
 
-    async def run_db(operation, *args):
+    async def run_db(operation, *args, **kwargs):
         if operation == telegram._commit_text_ingress:
-            return actor, None, None, False, None, telegram.CoachIngressAccess(actor, 1, 1, True)
+            return telegram._TextIngress(actor, access=telegram.CoachIngressAccess(actor, 1, 1, True),
+                                         admission=telegram.assistant_metrics.Admission(1, "processing"))
 
     async def coach(*_args, **_kwargs):
         coach_waiting.set()

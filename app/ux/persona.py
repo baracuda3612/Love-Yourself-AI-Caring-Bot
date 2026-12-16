@@ -13,7 +13,7 @@ PERSONA_TONE = {
 def get_persona(user_profile) -> str:
     if not user_profile:
         return DEFAULT_PERSONA
-    raw = getattr(user_profile, "coach_persona", None)
+    raw = getattr(user_profile, "assistant_persona", None)
     return raw if raw in PERSONAS else DEFAULT_PERSONA
 
 

@@ -41,6 +41,11 @@ def test_active_coach_tool_matrix(mode, format_, configured, waiting):
 @pytest.fixture
 def chat(monkeypatch, coach_db):
     db, _ = coach_db
+    models.Deployment.__table__.create(db.connection())
+    db.add(models.Deployment(
+        id=12, organization_id=1, deployment_key='coach-test', environment='testnet',
+        timezone_mode='single', notice_version_id=13,
+    ))
     db.add(models.UserProfile(
         user_id=1, daily_time_slots={'DAY': '14:00', 'EVENING': '20:30'},
         evening_slot_collected=False,
@@ -54,7 +59,7 @@ def chat(monkeypatch, coach_db):
             raise access.AccessDenied()
         if live.notice is None:
             raise privacy.NoticeRequired()
-        return SimpleNamespace(id=12, delivery_enabled=live.delivery_enabled), SimpleNamespace(id=live.notice)
+        return SimpleNamespace(id=12, delivery_enabled=live.delivery_enabled, assistant_enabled=True), SimpleNamespace(id=live.notice)
 
     monkeypatch.setattr(privacy, 'pinned_notice', pinned_notice)
     def read_pinned_notice(session, user_id):

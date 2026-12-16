@@ -12,11 +12,11 @@ from uuid import uuid4
 import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramNetworkError
-from aiogram.methods import AnswerCallbackQuery
-from aiogram.types import CallbackQuery, File, Message, Update
+from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, GetMe, GetUpdates, SendMessage, SetMyCommands
+from aiogram.types import CallbackQuery, File, Message, Update, User as TelegramUser
 from sqlalchemy.orm import Session
 
-from app import access, coach_history, coach_images, db, lifecycle, orchestrator, privacy, scheduler, telegram
+from app import access, assistant_metrics, coach_history, coach_images, db, lifecycle, orchestrator, privacy, scheduler, telegram
 from test_wp_03_5_postgres_completion import pg_engine, source_plan, terminalize
 from test_wp_05_1_coach_context import provider, tool_response
 from test_wp_05_2_coach_loop import text_response
@@ -35,10 +35,12 @@ def connect(pg_engine, monkeypatch):
     monkeypatch.setattr(telegram, "SessionLocal", session)
     monkeypatch.setattr(orchestrator, "SessionLocal", session)
     monkeypatch.setattr(coach_history, "SessionLocal", session)
+    monkeypatch.setattr(assistant_metrics, "_accounting_write", asyncio.Lock())
     monkeypatch.setattr(orchestrator, "get_stm_history", AsyncMock(return_value=[]))
     monkeypatch.setattr(orchestrator.session_memory, "get_pending_action", AsyncMock(return_value=None))
     monkeypatch.setattr(orchestrator.session_memory, "append_message", AsyncMock())
     monkeypatch.setattr(scheduler, "enable_completion_recovery", Mock())
+    monkeypatch.setattr(telegram.settings, "AI_ASSISTANT_DAILY_BUDGET_CENTS", 1_000_000)
     return session
 
 
@@ -394,7 +396,6 @@ async def test_coach_response_blocks_are_ordered_per_chat(connect, monkeypatch):
     last_part = "Кінець першої відповіді"
     second_reply = "Друга відповідь"
     first_started = asyncio.Event()
-    second_ready = asyncio.Event()
     release_first = asyncio.Event()
     sent = []
 
@@ -410,12 +411,11 @@ async def test_coach_response_blocks_are_ordered_per_chat(connect, monkeypatch):
         if text == "Перше питання":
             return text_response(f"{first_part}\n\n{last_part}")
         if text == "Друге питання":
-            second_ready.set()
             return text_response(second_reply)
         return text_response("Відповідь іншому учаснику")
 
     monkeypatch.setattr(Message, "answer", send)
-    provider(monkeypatch, reply_model)
+    model = provider(monkeypatch, reply_model)
 
     async def ingest(target_chat_id, message_id, text):
         message = telegram_message(target_chat_id, message_id, text).model_dump(by_alias=True)
@@ -427,16 +427,168 @@ async def test_coach_response_blocks_are_ordered_per_chat(connect, monkeypatch):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(ingest(chat_id, 200, "Перше питання"))
             await first_started.wait()
-            tasks.create_task(ingest(chat_id, 201, "Друге питання"))
-            await second_ready.wait()
+            await ingest(chat_id, 201, "Друге питання")
             await ingest(other_chat_id, 202, "Питання іншого учасника")
-            assert sent == [(chat_id, first_part), (other_chat_id, "Відповідь іншому учаснику")]
+            assert sent == [(chat_id, first_part), (chat_id, telegram._COACH_BUSY_REPLY),
+                            (other_chat_id, "Відповідь іншому учаснику")]
+            assert model.await_count == 2
             release_first.set()
+        await ingest(chat_id, 203, "Друге питання")
+        await ingest(chat_id, 203, "Друге питання")  # Telegram replay of an accepted message.
 
     assert sent[-2:] == [(chat_id, last_part), (chat_id, second_reply)]
+    assert model.await_count == 3
     with connect() as session:
         history = session.query(db.ChatHistory).filter_by(user_id=user_id, role="assistant")
         assert [row.text for row in history.order_by(db.ChatHistory.id)] == [first_part, last_part, second_reply]
+
+
+async def test_polling_keeps_menu_exercise_and_delivery_live_during_coach_load(connect, monkeypatch):
+    from app import user_menu
+    from app.exercise_delivery import ExerciseSendResult
+
+    now = datetime.now(timezone.utc)
+    work_days = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+    with connect() as session:
+        first, first_plan = source_plan(session, work_days=work_days)
+        others = [source_plan(session, work_days=work_days)[0] for _ in range(telegram._COACH_WORKERS - 1)]
+        delivery_owner, delivery_plan = source_plan(session, work_days=work_days)
+        for owner in (first, *others, delivery_owner):
+            acknowledge(session, owner)
+        step = first_plan.days[0].steps[0]
+        delivery = delivery_plan.days[0].steps[0]
+        for due in (step, delivery):
+            due.scheduled_for, due.expires_at = now - timedelta(minutes=2), now + timedelta(hours=1)
+        lifecycle.transition_plan_step(
+            session, user_id=first.id, step_id=step.id, target_status="delivered",
+            source_operation_id=f"wp053:delivery:{step.id}", occurred_at=now - timedelta(minutes=1),
+        )
+        record_delivery(session, first, step, 500, now - timedelta(minutes=1))
+        chat_id, other_id, delivery_chat = first.tg_id, others[0].tg_id, delivery_owner.tg_id
+        other_chats = [other.tg_id for other in others]
+        step_id, delivery_id = step.id, delivery.id
+        session.commit()
+
+    batches = asyncio.Queue()
+    model_started, resume_model, sending, resume_send = (asyncio.Event() for _ in range(4))
+    menu_sent, other_menu_sent, callback_sent = (asyncio.Event() for _ in range(3))
+    second_settled = asyncio.Event()
+    resume_refusal = asyncio.Event()
+    providers_full, resume_other_models, global_refusal = (asyncio.Event() for _ in range(3))
+    other_requests = 0
+    second_model_calls = []
+    sent_message_id = 1000
+
+    def update(update_id, actor, text):
+        return Update(update_id=update_id, message=telegram_message(actor, update_id, text))
+
+    async def transport(_bot, method, **_kwargs):
+        nonlocal sent_message_id
+        if isinstance(method, GetMe):
+            return TelegramUser(id=telegram.bot.id, is_bot=True, first_name="Test bot")
+        if isinstance(method, SetMyCommands):
+            return True
+        if isinstance(method, GetUpdates):
+            return await batches.get()
+        if isinstance(method, AnswerCallbackQuery):
+            assert method.text == "Виконано"
+            callback_sent.set()
+            return True
+        if isinstance(method, EditMessageReplyMarkup):
+            return True
+        assert isinstance(method, SendMessage)
+        if method.text == "Перша відповідь":
+            sending.set()
+            await resume_send.wait()
+        elif method.chat_id == chat_id and "Про проєкт" in method.text:
+            menu_sent.set()
+        elif method.chat_id == other_id and "Про проєкт" in method.text:
+            other_menu_sent.set()
+        elif method.chat_id == delivery_chat and method.text == telegram._COACH_BUSY_REPLY:
+            global_refusal.set()
+        elif method.chat_id == chat_id:
+            second_settled.set()
+            await resume_refusal.wait()
+        sent_message_id += 1
+        return telegram_message(method.chat_id, sent_message_id, method.text)
+
+    async def reply_model(**request):
+        nonlocal other_requests
+        text = request["input"][-1]["content"]
+        if text == "Перше питання":
+            model_started.set()
+            await resume_model.wait()
+            return text_response("Перша відповідь")
+        if text == "Питання іншого учасника":
+            other_requests += 1
+            if other_requests == len(other_chats):
+                providers_full.set()
+            await resume_other_models.wait()
+            return text_response("Відповідь іншому учаснику")
+        second_model_calls.append(True)
+        await sending.wait()
+        second_settled.set()
+        return text_response("Друга відповідь")
+
+    async def send_exercise(_bot, target_chat, presentation, **_kwargs):
+        assert target_chat == delivery_chat
+        return ExerciseSendResult("delivered", "text", presentation, "Вправа", target_chat, 501)
+
+    for name in ("SessionLocal", "ReceiptSessionLocal"):
+        monkeypatch.setattr(scheduler, name, connect)
+    monkeypatch.setattr(scheduler, "_event_loop", asyncio.get_running_loop())
+    monkeypatch.setattr(scheduler, "send_exercise", send_exercise)
+    monkeypatch.setattr(telegram.bot.session, "make_request", transport)
+    monkeypatch.setattr(telegram.dp, "_stop_signal", None)
+    monkeypatch.setattr(telegram.dp, "_stopped_signal", None)
+    provider(monkeypatch, reply_model)
+
+    batches.put_nowait([update(1, chat_id, "Перше питання")])
+    polling = asyncio.create_task(telegram.dp.start_polling(
+        telegram.bot, tasks_concurrency_limit=32, handle_signals=False, close_bot_session=False,
+    ))
+    try:
+        async with asyncio.timeout(8):
+            await model_started.wait()
+            batches.put_nowait([update(2, chat_id, "Друге питання"), *[
+                update(number, other_chat, "Питання іншого учасника")
+                for number, other_chat in enumerate(other_chats, start=3)
+            ]])
+            await providers_full.wait()
+            resume_model.set()
+            await sending.wait()
+            await second_settled.wait()
+            delivered_message = telegram_message(chat_id, 500, "Вправа")
+            callback = Update(update_id=7, callback_query=CallbackQuery(
+                id="wp053-complete", from_user=delivered_message.from_user, chat_instance="test",
+                data=f"task_complete:{step_id}", message=delivered_message,
+            ))
+            batches.put_nowait([update(6, chat_id, user_menu.ABOUT), callback, update(8, other_id, user_menu.ABOUT),
+                                update(9, delivery_chat, "Звернення під повним навантаженням")])
+
+            await other_menu_sent.wait()
+            delivery_result = await asyncio.to_thread(
+                scheduler.send_scheduled_message, delivery_chat, "", delivery_id, wait_for_receipt=True,
+            )
+            assert delivery_result.delivered
+            assert not resume_send.is_set()
+            try:
+                await asyncio.wait_for(asyncio.gather(menu_sent.wait(), callback_sent.wait(), global_refusal.wait()), 2)
+            except TimeoutError:
+                pytest.fail("Own menu or exercise acknowledgement blocked while the first Coach send waits")
+            assert not second_model_calls
+            with connect() as session:
+                assert session.get(db.AIPlanStep, step_id).step_status == "completed"
+                assert session.query(db.ExerciseDelivery).filter_by(plan_step_id=delivery_id).one().state == "delivered"
+    finally:
+        resume_model.set()
+        resume_send.set()
+        resume_refusal.set()
+        resume_other_models.set()
+        if not polling.done():
+            await asyncio.wait_for(telegram.dp.stop_polling(), 5)
+        await asyncio.wait_for(polling, 5)
+        await asyncio.gather(*telegram.dp._handle_update_tasks)
 
 
 @pytest.mark.parametrize("begin_deletion", [False, True])

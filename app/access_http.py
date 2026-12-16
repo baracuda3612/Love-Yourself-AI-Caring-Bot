@@ -5,13 +5,15 @@ import html
 import logging
 import secrets
 import re
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy import text
 
-from app import access, access_proof
+from app import access, access_proof, assistant_metrics
 from app.blocking_db import BlockingLane, DBBusyError
 from app.config import settings
 from app.db import SessionLocal
@@ -26,6 +28,34 @@ _operator_db = BlockingLane(1, "http-operator")
 _rosters = BlockingLane(1, "http-roster")
 _revocations = BlockingLane(1, "http-revoke")
 _providers = BlockingLane(4, "http-enrollment-provider")
+_assistant_reports = BlockingLane(1, "http-assistant-report")
+
+
+@router.post('/access/deployment/assistant')
+async def deployment_assistant(request: Request):
+    operator = await _operator_db.run(_operator, request)
+    body = await request.json()
+    if not isinstance(body, dict) or set(body) != {'deployment_id', 'enabled'}:
+        raise access.AccessDenied()
+    enabled = await _operator_db.run(_commit, access.set_assistant_enabled, **body, operator=operator)
+    return {"assistant_enabled": enabled}
+
+
+@router.get('/access/assistant-usage')
+async def assistant_usage(request: Request, user_id: int, start: datetime, end: datetime, after: int = 0):
+    await _operator_db.run(_operator, request)
+    try:
+        report = await _assistant_reports.run(_read_assistant_report, user_id=user_id,
+                                              start=start, end=end, after=after)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return report
+
+
+def _read_assistant_report(**filters):
+    with SessionLocal() as db:
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        return assistant_metrics.report(db, **filters)
 
 
 def _commit(operation, **kwargs):

@@ -87,9 +87,27 @@ document.
 | `TZ` | no | optional | optional | optional | default `Europe/Kyiv` |
 | `MODEL` | no | optional | optional | optional | general model selection |
 | `PLAN_MODEL` | no | optional | optional | optional | plan generation model |
-| `COACH_MODEL` | no | optional | optional | optional | AI assistant model |
+| `AI_ASSISTANT_MODEL` | no | optional | optional | optional | AI assistant model. Existing `COACH_MODEL` is used when `AI_ASSISTANT_MODEL` is unset or blank. |
+| `AI_ASSISTANT_MINUTE_LIMIT`, `AI_ASSISTANT_HOUR_LIMIT` | no | optional | optional | optional | Attempt limits per participant in rolling windows. Defaults 30/min and 300/hour. |
+| `AI_ASSISTANT_DAILY_USER_CALL_LIMIT` | no | optional | optional | optional | Provider turns per participant per UTC day. Defaults to 0 (disabled). Set to 10 for the pilot. |
+| `AI_ASSISTANT_DAILY_CALL_LIMIT`, `AI_ASSISTANT_DAILY_BUDGET_CENTS`, `AI_ASSISTANT_CALL_RESERVE_CENTS` | no | optional | optional | optional | Global per-database UTC-day caps and initial per-call reserve. Defaults 1,000 calls, 5,000 US cents and 1,100 US cents respectively. Confirm estimates against the isolated provider project before external beta. |
 | `MAX_TOKENS` | no | optional | optional | optional | integer 1–32768; default 300 |
 | `TEMPERATURE` | no | optional | optional | optional | number 0–2; default 0.7 |
+
+Use this profile for the first Coach pilot with 100 participants.
+
+```dotenv
+AI_ASSISTANT_MODEL=gpt-6.1-terra
+AI_ASSISTANT_DAILY_USER_CALL_LIMIT=10
+AI_ASSISTANT_DAILY_CALL_LIMIT=1000
+AI_ASSISTANT_DAILY_BUDGET_CENTS=500
+AI_ASSISTANT_CALL_RESERVE_CENTS=10
+```
+
+The profile is applied when configuring the pilot. The application still
+defaults to its existing model and keeps the participant quota off unless
+configured. Multiple independently funded pilots sharing a database require
+per-pilot accounting before using a shared production OpenAI project.
 
 Future enrollment, telemetry, and aggregate variables must be added here and
 to the typed settings contract by the package that introduces their runtime

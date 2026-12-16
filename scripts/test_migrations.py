@@ -23,7 +23,7 @@ from sqlalchemy.orm import sessionmaker
 from scripts.inspect_database_schema import inspect_database
 
 
-EXPECTED_REVISION = "20261202_coach_media"
+EXPECTED_REVISION = "20261203_assistant_metrics"
 EXPECTED_APPLICATION_TABLES = {
     "access_proofs",
     "access_admin_operations",
@@ -31,6 +31,9 @@ EXPECTED_APPLICATION_TABLES = {
     "access_entitlements",
     "access_identities",
     "aggregate_records",
+    "assistant_budget_days",
+    "assistant_model_calls",
+    "assistant_turns",
     "ai_plan_days",
     "ai_plan_steps",
     "ai_plan_versions",
@@ -103,17 +106,52 @@ def _assert_inventory(inventory: dict[str, object]) -> None:
     assert enum_names == EXPECTED_ENUMS
 
 
-def _run_alembic(target_url: str, revision: str, *, check: bool = True) -> subprocess.CompletedProcess:
+def _run_alembic(target_url: str, revision: str, *, check: bool = True, direction: str = "upgrade") -> subprocess.CompletedProcess:
     environment = os.environ.copy()
     environment["DATABASE_URL"] = target_url
     return subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", revision],
+        [sys.executable, "-m", "alembic", "-c", "alembic.ini", direction, revision],
         cwd=Path(__file__).resolve().parents[1],
         env=environment,
         check=check,
         capture_output=not check,
         text=not check,
     )
+
+
+def _rehearse_assistant_identifiers(target_url: str) -> None:
+    from contextlib import closing
+
+    previous = "20261202_coach_media"
+    _run_alembic(target_url, previous)
+    with closing(psycopg2.connect(target_url)) as connection, connection, connection.cursor() as cursor:
+        cursor.execute("INSERT INTO users (tg_id, timezone, is_active) VALUES (990053, 'UTC', true) RETURNING id")
+        user_id, = cursor.fetchone()
+        cursor.execute("INSERT INTO user_profiles (user_id, coach_persona) VALUES (%s, 'empath')", (user_id,))
+        cursor.execute("INSERT INTO chat_history (user_id, role, text) VALUES (%s,'assistant','fixture') RETURNING id", (user_id,))
+        message_id, = cursor.fetchone()
+        cursor.execute("""
+            INSERT INTO feedback_events (user_id, source, source_operation_id, coach_message_id, value, category, context)
+            VALUES (%s, 'coach_quality', 'legacy:coach:feedback', %s, 'helpful', 'coach', '{}') RETURNING id
+        """, (user_id, message_id))
+        feedback_id, = cursor.fetchone()
+
+    for direction, revision, prefix in (("upgrade", "head", "assistant"), ("downgrade", previous, "coach")):
+        _run_alembic(target_url, revision, direction=direction)
+        with closing(psycopg2.connect(target_url)) as connection, connection, connection.cursor() as cursor:
+            cursor.execute(sql.SQL("SELECT {} FROM user_profiles WHERE user_id = %s").format(sql.Identifier(f"{prefix}_persona")), (user_id,))
+            assert cursor.fetchone() == ("empath",)
+            cursor.execute(sql.SQL("SELECT source::text, source_operation_id, {}, category::text FROM feedback_events WHERE id = %s")
+                           .format(sql.Identifier(f"{prefix}_message_id")), (feedback_id,))
+            assert cursor.fetchone() == (f"{prefix}_quality", "legacy:coach:feedback", message_id, prefix)
+            # Re-run the ownership trigger against the retained source.
+            cursor.execute("UPDATE feedback_events SET user_id = %s WHERE id = %s", (user_id, feedback_id))
+
+    _run_alembic(target_url, "head")
+    with closing(psycopg2.connect(target_url)) as connection, connection, connection.cursor() as cursor:
+        cursor.execute("DELETE FROM feedback_events WHERE id = %s", (feedback_id,))
+        cursor.execute("DELETE FROM chat_history WHERE id = %s", (message_id,))
+        cursor.execute("DELETE FROM users WHERE id = %s", (user_id,))
 
 
 def _seed_legacy_rows(connection, *, duplicate_current: bool = False) -> None:
@@ -782,11 +820,11 @@ def _assert_event_privacy_operations(target_url: str) -> None:
             (
                 """
                 INSERT INTO feedback_events (
-                  user_id, source, source_operation_id, coach_message_id, value
-                ) VALUES (%s, 'coach_quality', 'rehearsal:cross-coach', %s, 'helpful')
+                  user_id, source, source_operation_id, assistant_message_id, value
+                ) VALUES (%s, 'assistant_quality', 'rehearsal:cross-coach', %s, 'helpful')
                 """,
                 (raw_user_id, assistant_message_id),
-                "coach feedback target is not an assistant message owned by user",
+                "assistant feedback target is not an assistant message owned by user",
             ),
             (
                 """
@@ -825,9 +863,9 @@ def _assert_event_privacy_operations(target_url: str) -> None:
                 """
                 INSERT INTO feedback_events (
                   user_id, source, source_operation_id,
-                  coach_message_id, source_message_id, value
+                  assistant_message_id, source_message_id, value
                 ) VALUES (
-                  %s, 'coach_quality', 'rehearsal:extra-coach-target',
+                  %s, 'assistant_quality', 'rehearsal:extra-coach-target',
                   %s, %s, 'helpful'
                 )
                 """,
@@ -1963,7 +2001,7 @@ def main() -> None:
             _assert_seeded_backfill(scratch)
             with scratch.cursor() as cursor:
                 cursor.execute("TRUNCATE users CASCADE")
-        _run_alembic(target_url, "head")
+        _rehearse_assistant_identifiers(target_url)
         _run_alembic(target_url, "head")
         target_connection = psycopg2.connect(
             target_url,
