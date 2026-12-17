@@ -17,11 +17,11 @@ from test_wp_05_2_coach_loop import text_response
 from test_wp_05_2_coach_postgres import acknowledge, connect, pg_engine, pytestmark, source_plan, telegram_message  # noqa: F401
 
 
-async def send_update(actor, message_id, text):
+async def send_update(actor, message_id, text, *, polling_arrival=None):
     payload = telegram_message(actor, message_id, text).model_dump(by_alias=True)
     await telegram.dp.feed_update(telegram.bot, Update.model_validate({
         "update_id": message_id, "message": payload,
-    }, context={"bot": telegram.bot}))
+    }, context={"bot": telegram.bot}), polling_arrival=polling_arrival)
 
 
 async def test_same_app_serves_groups_with_and_without_assistant(connect, monkeypatch):
@@ -110,7 +110,7 @@ async def test_operator_disable_stops_text_admitted_before_context_finished(conn
         assert turn.fallback
         assert session.query(db.AssistantModelCall).filter_by(turn_id=turn.id).count() == 0
         budget = session.get(db.AssistantBudgetDay, day)
-        assert (budget.call_count, budget.committed_microusd) == before
+        assert ((budget.call_count, budget.committed_microusd) if budget else (0, 0)) == before
 
 
 @pytest.mark.parametrize("provider_started", [False, True])
@@ -191,7 +191,7 @@ async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, 
         assert kwargs["store"] is False
         if kwargs["input"][-1]["content"] == "Приватне звернення 2":
             raise TimeoutError("Never include this provider body")
-        reply = tool_response("get_plan_status", "{}")
+        reply = tool_response("get_exercise_deliveries", '{"start_date":"2026-02-03","end_date":"2026-02-04"}')
         reply.model = "gpt-6.2-sol"
         reply.usage = SimpleNamespace(
             input_tokens=1200, output_tokens=75,
@@ -236,6 +236,23 @@ async def test_per_call_and_turn_usage_reconcile_with_provider_payload(connect, 
     assert second["calls"][0]["input_tokens"] is None and second["fallback"] is True
     assert "Приватне звернення" not in repr(view)
     assert "Never include" not in repr(view)
+
+    monkeypatch.setattr(access_http, "SessionLocal", connect)
+    monkeypatch.setattr(access_http.settings, "ACCESS_OPERATOR_SECRET", "disposable-operator")
+    monkeypatch.setattr(access_proof, "rate_limit", lambda *_args, **_kwargs: None)
+    params = {"user_id": user_id, "start": start.isoformat(), "end": end.isoformat()}
+    async with AsyncClient(transport=ASGITransport(app=api.app), base_url="http://testserver") as client:
+        denied = await client.get("/access/assistant-usage", params=params)
+        assert denied.status_code == 403
+        response = await client.get("/access/assistant-usage", params=params,
+                                    headers={"Authorization": "Bearer disposable-operator"})
+    assert response.status_code == 200
+    report = response.json()
+    assert (report["attempt_count"], report["message_count"], report["model_call_count"]) == (3, 3, 2)
+    assert report["estimated_usd"] is None and float(report["known_estimated_usd"]) == 0.0014
+    assert [len(turn["calls"]) for turn in report["messages"]] == [1, 1, 0]
+    for private in ("Приватне звернення", "Never include", "call_wp051", "2026-02-03", "підтверджені доставки"):
+        assert private not in response.text
 
 
 def test_operator_report_keeps_summary_and_details_on_one_snapshot(connect, pg_engine, monkeypatch):
