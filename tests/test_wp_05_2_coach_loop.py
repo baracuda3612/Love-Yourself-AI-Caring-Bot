@@ -1,4 +1,4 @@
-"""The first provider response selects work; the second can only voice evidence."""
+"""One model pass selects work. The backend reports the outcome."""
 
 import asyncio
 import json
