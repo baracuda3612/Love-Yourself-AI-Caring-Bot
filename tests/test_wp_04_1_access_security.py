@@ -535,7 +535,11 @@ async def test_assistant_memory_records_only_confirmed_telegram_reply(monkeypatc
     monkeypatch.setattr(access, 'outbound_claim', lambda *a, **k: access.now_utc())
     stored = []
     db = Mock()
-    db.add.side_effect = stored.append
+    def insert_receipt(statement):
+        stored.append(statement.compile().params)
+        return Mock(**{"scalar_one_or_none.return_value": 101})
+
+    db.execute.side_effect = insert_receipt
     db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = (77,)
     monkeypatch.setattr(telegram, 'SessionLocal', lambda: nullcontext(db))
     message = SimpleNamespace(
@@ -546,9 +550,10 @@ async def test_assistant_memory_records_only_confirmed_telegram_reply(monkeypatc
     assert memory.messages == [] and stored == []
 
     message.answer.side_effect = None
+    message.answer.return_value = SimpleNamespace(chat=message.chat, message_id=101)
     await telegram._send_agent_response(message, 77, {'reply_text': 'delivered reply'})
     assert memory.messages == [(77, 'assistant', 'delivered reply')]
-    assert len(stored) == 1 and stored[0].text == 'delivered reply'
+    assert len(stored) == 1 and stored[0]['text'] == 'delivered reply'
 
 
 async def test_revocation_during_daily_pulse_generation_prevents_send(monkeypatch):

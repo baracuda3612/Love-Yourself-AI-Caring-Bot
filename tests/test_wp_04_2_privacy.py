@@ -85,6 +85,19 @@ def test_runtime_logging_drops_content_urls_provider_and_sql_exception_bodies():
         assert 'ValueError' in record.getMessage()
         safe=factory('app.scheduler',logging.INFO,__file__,10,'privacy_retention_removed=%d',(25,),None)
         assert safe.getMessage()=='privacy_retention_removed=25'
+        from app.logging import assistant_phases
+        trace_id = "abcd" * 8
+        args = ("history_stored", trace_id, 500, 1)
+        event = factory(assistant_phases.__name__, logging.INFO, __file__, 10,
+                        assistant_phases.PHASE_EVENT, args, None)
+        assert event.getMessage() == assistant_phases.PHASE_EVENT % args
+        forged = factory(assistant_phases.__name__, logging.INFO, __file__, 10,
+                         assistant_phases.PHASE_EVENT, ("ack", "private conversation", 500, 1), None)
+        assert "private conversation" not in forged.getMessage()
+        refused = factory(assistant_phases.__name__, logging.INFO, __file__, 10,
+                          assistant_phases.EARLY_REFUSAL, (3,), None)
+        assert refused.getMessage() == "assistant_early_refusal_total=3"
+
     finally:
         logging.setLogRecordFactory(previous)
 

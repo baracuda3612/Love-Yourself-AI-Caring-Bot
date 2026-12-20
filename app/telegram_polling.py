@@ -11,6 +11,10 @@ from aiogram.methods import GetUpdates
 
 
 class ActorFairDispatcher(Dispatcher):
+    def __init__(self, *, priority_update=None, **kwargs):
+        super().__init__(**kwargs)
+        self._priority_update = priority_update
+
     async def _polling(
         self, bot, polling_timeout=30, handle_as_tasks=True,
         backoff_config=DEFAULT_BACKOFF_CONFIG, allowed_updates=None,
@@ -27,6 +31,8 @@ class ActorFairDispatcher(Dispatcher):
         await bot.me()
         pending = deque()
         running = set()
+        ordinary = set()
+        reserve = min(4, tasks_concurrency_limit // 4) if self._priority_update else 0
         active_by_actor = Counter()
         actor_slots = {}
         space = asyncio.Event()
@@ -51,13 +57,17 @@ class ActorFairDispatcher(Dispatcher):
             return result if last_seen is None else [update for update in result if update.update_id > last_seen]
 
         def start_ready():
+            blocked_actors = set()
             for _ in range(len(pending)):
-                actor_id, update, received = pending.popleft()
+                actor_id, update, received, priority = pending.popleft()
                 # A Coach turn can release ordered ingress before its reply.
                 # Allow the next action while bounding in-flight work per actor.
                 if (len(running) >= tasks_concurrency_limit or actor_id in actor_slots
-                        or active_by_actor[actor_id] >= 2):
-                    pending.append((actor_id, update, received))
+                        or actor_id in blocked_actors or active_by_actor[actor_id] >= 2
+                        or (not priority and len(ordinary) >= tasks_concurrency_limit - reserve)):
+                    pending.append((actor_id, update, received, priority))
+                    if actor_id is not None:
+                        blocked_actors.add(actor_id)
                     continue
                 token = object()
                 if actor_id is not None:
@@ -72,6 +82,8 @@ class ActorFairDispatcher(Dispatcher):
                     ),
                 ))
                 running.add(task)
+                if not priority:
+                    ordinary.add(task)
                 self._handle_update_tasks.add(task)
                 task.add_done_callback(lambda done, actor=actor_id, slot=token: finished(done, actor, slot))
 
@@ -86,6 +98,7 @@ class ActorFairDispatcher(Dispatcher):
             if task not in running:
                 return
             running.remove(task)
+            ordinary.discard(task)
             if actor_id is not None:
                 active_by_actor[actor_id] -= 1
                 if not active_by_actor[actor_id]:
@@ -108,7 +121,8 @@ class ActorFairDispatcher(Dispatcher):
                     await space.wait()
                 event = update.callback_query or update.message
                 actor_id = event.from_user.id if event and event.from_user else None
-                pending.append((actor_id, update, arrival))
+                priority = self._priority_update is not None and self._priority_update(update)
+                pending.append((actor_id, update, arrival, priority))
                 last_seen = update.update_id
                 start_ready()
         finally:

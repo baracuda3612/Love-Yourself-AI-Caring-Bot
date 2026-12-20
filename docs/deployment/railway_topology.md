@@ -88,6 +88,7 @@ document.
 | `MODEL` | no | optional | optional | optional | general model selection |
 | `PLAN_MODEL` | no | optional | optional | optional | plan generation model |
 | `AI_ASSISTANT_MODEL` | no | optional | optional | optional | AI assistant model. Existing `COACH_MODEL` is used when `AI_ASSISTANT_MODEL` is unset or blank. |
+| `AI_ASSISTANT_CONCURRENT_TURNS` | no | optional | optional | optional | Active Coach turns per process. Default 4, accepted range 1–50. Validate the selected live limit in WP‑09.4. |
 | `AI_ASSISTANT_MINUTE_LIMIT`, `AI_ASSISTANT_HOUR_LIMIT` | no | optional | optional | optional | Attempt limits per participant in rolling windows. Defaults 30/min and 300/hour. |
 | `AI_ASSISTANT_DAILY_USER_CALL_LIMIT` | no | optional | optional | optional | Provider turns per participant per UTC day. Defaults to 0 (disabled). Set to 10 for the pilot. |
 | `AI_ASSISTANT_DAILY_CALL_LIMIT`, `AI_ASSISTANT_DAILY_BUDGET_CENTS`, `AI_ASSISTANT_CALL_RESERVE_CENTS` | no | optional | optional | optional | Global per-database UTC-day caps and initial per-call reserve. Defaults 1,000 calls, 5,000 US cents and 1,100 US cents respectively. Confirm estimates against the isolated provider project before external beta. |

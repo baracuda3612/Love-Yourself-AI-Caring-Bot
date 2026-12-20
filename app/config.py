@@ -144,6 +144,7 @@ class Settings:
     MODEL: str = "gpt-5-mini"
     PLAN_MODEL: str = "gpt-4.1-mini"
     AI_ASSISTANT_MODEL: str = "gpt-6.2-sol"
+    AI_ASSISTANT_CONCURRENT_TURNS: int = 4
     AI_ASSISTANT_MINUTE_LIMIT: int = 30
     AI_ASSISTANT_HOUR_LIMIT: int = 300
     AI_ASSISTANT_DAILY_USER_CALL_LIMIT: int = 0
@@ -242,6 +243,7 @@ class Settings:
 
         admin_ids = _admin_ids(source.get("ADMIN_IDS"), errors)
         max_tokens = _integer(source, "MAX_TOKENS", 300, 1, 32768, errors)
+        assistant_concurrent_turns = _integer(source, "AI_ASSISTANT_CONCURRENT_TURNS", 4, 1, 50, errors)
         assistant_minute_limit = _integer(source, "AI_ASSISTANT_MINUTE_LIMIT", 30, 1, 300, errors)
         assistant_hour_limit = _integer(source, "AI_ASSISTANT_HOUR_LIMIT", 300, 1, 3000, errors)
         if assistant_minute_limit > assistant_hour_limit:
@@ -297,6 +299,7 @@ class Settings:
             AI_ASSISTANT_MODEL=(source.get("AI_ASSISTANT_MODEL", "").strip()
                                 or source.get("COACH_MODEL", "").strip()
                                 or cls.AI_ASSISTANT_MODEL),
+            AI_ASSISTANT_CONCURRENT_TURNS=assistant_concurrent_turns,
             AI_ASSISTANT_MINUTE_LIMIT=assistant_minute_limit,
             AI_ASSISTANT_HOUR_LIMIT=assistant_hour_limit,
             AI_ASSISTANT_DAILY_USER_CALL_LIMIT=assistant_daily_user_call_limit,

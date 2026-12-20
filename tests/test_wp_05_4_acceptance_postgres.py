@@ -315,3 +315,99 @@ async def test_pilot_last_reserve_and_unpriced_timeouts(connect, monkeypatch, se
         view = assistant_metrics.report(session, blocked_id, now, now + timedelta(minutes=1))
         assert view["turn_outcomes"] == {"cost_breaker": 2}
         assert view["model_call_count"] == 0
+
+
+@pytest.mark.parametrize("commit_before_failure", [False, True])
+async def test_history_failure_after_ack_never_replies_again(member, sent, connect, monkeypatch, caplog,
+                                                              commit_before_failure):
+    from app.blocking_db import DBBusyError
+    from app.logging import assistant_phases
+
+    actor, user_id, _ = member
+    monkeypatch.setattr(assistant_phases.logger, "handlers", [])
+    monkeypatch.setattr(assistant_phases.logger, "propagate", True)
+    save = telegram._save_coach_reply
+    writes = []
+
+    def fail_receipt(*args):
+        writes.append(args[2])
+        if commit_before_failure and len(writes) == 1:
+            assert save(*args) == "history_stored"
+        elif commit_before_failure:
+            return save(*args)
+        raise DBBusyError("injected after transport ACK")
+
+    monkeypatch.setattr(telegram, "_save_coach_reply", fail_receipt)
+    model = provider(monkeypatch, AsyncMock(return_value=terra_response()))
+    with caplog.at_level("INFO", logger=assistant_phases.__name__):
+        await send_update(actor, 1, "Приватний синтетичний вхід")
+    model.assert_awaited_once()
+    assert writes == [1000, 1000]
+    assert [reply.text for reply, _ in sent] == ["Коротка відповідь Coach"]
+    with connect() as session:
+        history = session.query(db.ChatHistory).filter_by(user_id=user_id, role="assistant").all()
+        assert [row.telegram_message_id for row in history] == ([1000] if commit_before_failure else [])
+        assert session.query(db.AssistantTurn).filter_by(user_id=user_id).one().telegram_outcome == "acknowledged"
+    phases = [rec.args for rec in caplog.records if rec.msg == assistant_phases.PHASE_EVENT]
+    assert [phase for phase, *_ in phases] == [
+        "receive", "admitted", "send", "ack", "history_duplicate" if commit_before_failure else "history_failed",
+    ]
+    assert len({trace_id for _, trace_id, _, _ in phases}) == 1
+    assert "Приватний синтетичний вхід" not in caplog.text
+    assert "Коротка відповідь Coach" not in caplog.text
+
+
+@pytest.mark.parametrize("cold", [False, True])
+async def test_schedule_form_does_not_take_the_last_coach_slot(member, sent, connect, monkeypatch, cold):
+    from collections import OrderedDict
+
+    from app import menu_input
+
+    coach_chat, _, _ = member
+    monkeypatch.setattr(telegram, "_COACH_WORKERS", 1)
+    monkeypatch.setattr(telegram, "_text_prompts", OrderedDict())
+    with connect() as session:
+        owner, plan = source_plan(session)
+        acknowledge(session, owner)
+        enrollment = session.query(db.DeploymentEnrollment).filter_by(user_id=owner.id).one()
+        notice_id = session.get(db.Deployment, enrollment.deployment_id).notice_version_id
+        menu_input.open_prompt(session, owner, notice_id, "day", floor=1, plan=plan)
+        form_chat, form_user = owner.tg_id, owner.id
+        session.commit()
+    await telegram._open_menu(telegram_message(form_chat, 1, "Мій розклад"), form_chat, "input_pending")
+    assert form_chat in telegram._text_prompts
+    if cold:
+        telegram._text_prompts.clear()
+
+    original_form_lane = telegram.run_text_db if cold else telegram.run_db
+    reached_form_db = asyncio.Event()
+    release_form_db = asyncio.Event()
+
+    async def hold_form(fn, *args, **kwargs):
+        if fn is telegram._commit_text_ingress and args[0].chat.id == form_chat:
+            assert kwargs.get("prompt_only", False) is not cold
+            reached_form_db.set()
+            await release_form_db.wait()
+        return await original_form_lane(fn, *args, **kwargs)
+
+    monkeypatch.setattr(telegram, "run_text_db" if cold else "run_db", hold_form)
+    model = provider(monkeypatch, AsyncMock(return_value=terra_response()))
+    async with asyncio.timeout(6), asyncio.TaskGroup() as tasks:
+        tasks.create_task(send_update(form_chat, 2, "16:30"))
+        try:
+            await reached_form_db.wait()
+            await send_update(coach_chat, 1, "Який у мене розклад?")
+            model.assert_awaited_once()
+            assert sent[-1][0].text == "Коротка відповідь Coach"
+        finally:
+            release_form_db.set()
+    with connect() as session:
+        assert session.get(db.User, form_user).profile.daily_time_slots["DAY"] == "16:30"
+        assert session.query(db.AssistantTurn).filter_by(user_id=form_user).count() == 0
+
+    # If the prompt closed before the hint was observed, the DB declines the
+    # form route and the same input still reaches normal Coach admission.
+    telegram._text_prompts[form_chat] = monotonic() + 60
+    await send_update(form_chat, 3, "Що далі за розкладом?")
+    assert model.await_count == 2
+    assert sent[-1][0].text == "Коротка відповідь Coach"

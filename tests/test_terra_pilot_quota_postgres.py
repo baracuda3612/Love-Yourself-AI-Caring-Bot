@@ -178,6 +178,9 @@ def test_cohort_limits_are_configurable():
     config = Settings.from_mapping(dict(
         ENVIRONMENT="dev", BOT_TOKEN="test", OPENAI_API_KEY="test", DATABASE_URL="postgresql://127.0.0.1/test",
         AI_ASSISTANT_DAILY_USER_CALL_LIMIT="10", AI_ASSISTANT_DAILY_CALL_LIMIT="100000",
+        AI_ASSISTANT_CONCURRENT_TURNS="50",
     ))
+    assert config.AI_ASSISTANT_CONCURRENT_TURNS == 50
+    assert Settings.AI_ASSISTANT_CONCURRENT_TURNS == 4
     assert config.AI_ASSISTANT_DAILY_USER_CALL_LIMIT == 10
     assert config.AI_ASSISTANT_DAILY_CALL_LIMIT == 100_000

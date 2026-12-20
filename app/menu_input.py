@@ -1,6 +1,6 @@
 """Explicit Telegram text actions. Call under the access-checked user lock."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -227,6 +227,6 @@ def pending_screen(user, row, *, in_setup):
             "Підтвердити обрану дію?", in_setup=in_setup,
             actions=((label, f"confirm:{row.nonce}"), ("Скасувати", f"input_cancel:{row.nonce}")),
         )
-    return user_menu.navigation(
+    return replace(user_menu.navigation(
         body, in_setup=in_setup, actions=(("Скасувати", f"input_cancel:{row.nonce}"),),
-    )
+    ), expects_text=True)

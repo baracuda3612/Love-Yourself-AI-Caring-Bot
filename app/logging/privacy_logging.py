@@ -7,6 +7,8 @@ operational fields; privacy maintenance already exposes bounded counts.
 """
 import logging
 
+from app.logging import assistant_phases
+
 
 def install_privacy_logging():
     previous = logging.getLogRecordFactory()
@@ -16,10 +18,15 @@ def install_privacy_logging():
     def factory(*args, **kwargs):
         record = previous(*args, **kwargs)
         exception_type = record.exc_info[0].__name__ if record.exc_info else 'none'
-        # Keep only a reviewed, fixed-template numeric maintenance outcome.
-        if record.msg == 'privacy_retention_removed=%d' and isinstance(record.args, tuple) and len(record.args)==1 and type(record.args[0]) is int:
-            pass
-        else:
+        maintenance_count = (
+            record.msg == "privacy_retention_removed=%d" and isinstance(record.args, tuple)
+            and len(record.args) == 1 and type(record.args[0]) is int
+        )
+        assistant_event = (
+            record.name == assistant_phases.__name__
+            and assistant_phases.safe_operational_record(record.msg, record.args)
+        )
+        if not (maintenance_count or assistant_event):
             record.msg = 'event module=%s function=%s line=%d exception=%s'
             record.args = (record.module, record.funcName, record.lineno, exception_type)
         record.exc_info = None; record.exc_text = None; record.stack_info = None

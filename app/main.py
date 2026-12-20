@@ -16,11 +16,13 @@ import uvicorn
 from app.api import app
 from app.config import settings
 from app.db import audit_startup_schema
+from app.logging import assistant_phases
 from app.scheduler import restore_scheduled_timers, start_scheduler
 from app.telegram import bot, dp
 
 
 async def main() -> None:
+    assistant_phases.configure_logging()
     audit_startup_schema()
     if not settings.IS_DEV:
         from app.access_environment import audit_environment

@@ -252,7 +252,7 @@ async def test_polling_menu_opens_while_same_actors_coach_reply_waits(monkeypatc
         menu_opened.set()
 
     monkeypatch.setattr(telegram.bot.session, "make_request", transport)
-    monkeypatch.setattr(telegram, "run_db", run_db)
+    monkeypatch.setattr(telegram, "run_text_db", run_db)
     monkeypatch.setattr(telegram, "handle_incoming_message", coach)
     monkeypatch.setattr(telegram, "_send_agent_response", AsyncMock())
     monkeypatch.setattr(telegram, "_open_menu", menu)
@@ -285,3 +285,45 @@ async def test_feedback_reports_stored_answer_and_removes_controls(monkeypatch, 
     assert boundary.call_args.kwargs['value'] == 'worse'
     db.commit.assert_called_once(); project.assert_awaited_once_with(10)
     cb.message.answer.assert_not_awaited()
+
+
+async def test_db_queue_expires_waiting_work_and_remains_bounded():
+    from threading import Event
+
+    from app.blocking_db import BlockingLane, DBBusyError
+
+    lane = BlockingLane(1, "queue-test", queued=1, start_timeout=0.08)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    invoked = []
+
+    def held():
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(timeout=3):
+            raise TimeoutError("test did not release DB work")
+
+    worker = asyncio.create_task(lane.run(held))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            waiting = asyncio.create_task(lane.run(invoked.append, "expired"))
+            while lane.available():
+                await asyncio.sleep(0)
+            with pytest.raises(DBBusyError):
+                await lane.run(invoked.append, "overflow")
+            with pytest.raises(DBBusyError):
+                await waiting
+            assert lane.available() == 0
+            with pytest.raises(DBBusyError):
+                await lane.run(invoked.append, "still full")
+            release.set()
+            await worker
+            while lane.available() != 2:
+                await asyncio.sleep(0)
+            await lane.run(invoked.append, "accepted")
+        assert invoked == ["accepted"]
+    finally:
+        release.set()
+        await worker
+        lane.shutdown()
