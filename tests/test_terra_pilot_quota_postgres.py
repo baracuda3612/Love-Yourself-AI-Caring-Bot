@@ -110,6 +110,7 @@ def test_100_participants_have_ten_turns_against_10000_accounts(connect, monkeyp
             for i in range(10_000)
         ])
         participants = session.query(db.User.id).filter(db.User.tg_id.between(start, start + 99)).all()
+        extra = session.query(db.User.id).filter_by(tg_id=start + 100).scalar()
         session.commit()
     for number in range(1, 11):
         for (user_id,) in participants:
@@ -118,7 +119,12 @@ def test_100_participants_have_ten_turns_against_10000_accounts(connect, monkeyp
             complete(connect, turn.turn_id, metrics.reserve_provider_call(connect, turn.turn_id, TERRA))
     for (user_id,) in participants:
         assert ingress(connect, user_id, 11, now).outcome == metrics.DAILY_USER_LIMIT
+    # A different participant still has personal quota and the day has budget.
+    overflow = ingress(connect, extra, 1, now)
+    assert overflow.outcome == "processing"
+    assert metrics.reserve_provider_call(connect, overflow.turn_id, TERRA) is None
     with connect() as session:
+        assert session.query(db.AssistantModelCall).filter_by(turn_id=overflow.turn_id).count() == 0
         ledger = session.get(db.AssistantBudgetDay, now.date())
         assert ledger.call_count == 1000
         assert ledger.committed_microusd == 3_707_000
@@ -172,6 +178,9 @@ def test_cohort_limits_are_configurable():
     config = Settings.from_mapping(dict(
         ENVIRONMENT="dev", BOT_TOKEN="test", OPENAI_API_KEY="test", DATABASE_URL="postgresql://127.0.0.1/test",
         AI_ASSISTANT_DAILY_USER_CALL_LIMIT="10", AI_ASSISTANT_DAILY_CALL_LIMIT="100000",
+        AI_ASSISTANT_CONCURRENT_TURNS="50",
     ))
+    assert config.AI_ASSISTANT_CONCURRENT_TURNS == 50
+    assert Settings.AI_ASSISTANT_CONCURRENT_TURNS == 4
     assert config.AI_ASSISTANT_DAILY_USER_CALL_LIMIT == 10
     assert config.AI_ASSISTANT_DAILY_CALL_LIMIT == 100_000

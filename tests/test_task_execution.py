@@ -206,6 +206,113 @@ async def test_one_actors_menu_backlog_does_not_consume_other_polling_slots(monk
         await asyncio.gather(*telegram.dp._handle_update_tasks)
 
 
+@pytest.mark.parametrize("ordinary_count, notice_fails", [(1, False), (100, False), (101, False), (101, True)])
+async def test_polling_offset_tracks_queued_updates_while_one_actor_waits(monkeypatch, caplog, ordinary_count,
+                                                                        notice_fails):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import GetMe, GetUpdates, SendMessage, SetMyCommands
+    from aiogram.types import Update, User
+
+    from app.logging.privacy_logging import POLLING_BACKLOG
+    from app.telegram_polling import ActorFairDispatcher
+    from app.user_menu import SCHEDULE
+
+    first_actor, other_actor = 800101, 800102
+    waiting, release, second_poll, other_handled, refused = (asyncio.Event() for _ in range(5))
+    offsets, first_actor_started = [], []
+    dispatcher = ActorFairDispatcher(priority_update=telegram._priority_update)
+
+    def update(number, actor, text):
+        return Update.model_validate({
+            "update_id": number,
+            "message": {
+                "message_id": number, "date": 1, "text": text,
+                "from": {"id": actor, "first_name": "Test", "is_bot": False},
+                "chat": {"id": actor, "type": "private"},
+            },
+        }, context={"bot": telegram.bot})
+
+    updates = [update(number, first_actor, "Звичайне повідомлення") for number in range(1, ordinary_count + 1)]
+    if ordinary_count == 100:
+        # Telegram repeats 99 pending updates plus this already started update.
+        updates.append(update(101, other_actor, SCHEDULE))
+    priority = update(len(updates) + 1, other_actor, SCHEDULE)
+
+    @dispatcher.message()
+    async def handle(message):
+        if message.chat.id == other_actor:
+            if message.message_id == priority.update_id:
+                other_handled.set()
+            return
+        first_actor_started.append(message.message_id)
+        waiting.set()
+        await release.wait()
+
+    async def transport(_bot, method, **_kwargs):
+        if isinstance(method, GetMe):
+            return User(id=telegram.bot.id, is_bot=True, first_name="Test bot")
+        if isinstance(method, SetMyCommands):
+            return True
+        if isinstance(method, SendMessage):
+            assert method.chat_id == first_actor
+            assert "може залишитися без відповіді" in method.text
+            assert "повтори" not in method.text.lower()
+            refused.set()
+            if notice_fails:
+                raise TelegramNetworkError(method=method, message="synthetic refusal transport failure")
+            return telegram_message_ack
+        assert isinstance(method, GetUpdates)
+        offsets.append(method.offset)
+        if len(offsets) == 1:
+            return updates[:100]
+        if len(offsets) == 2:
+            second_poll.set()
+        response = [item for item in [*updates, priority] if item.update_id >= method.offset][:100]
+        if response:
+            return response
+        await asyncio.Future()
+
+    monkeypatch.setattr(telegram.bot.session, "make_request", transport)
+    telegram_message_ack = update(200, first_actor, "Підтверджена відмова").message
+    polling = asyncio.create_task(dispatcher.start_polling(
+        telegram.bot, tasks_concurrency_limit=32, handle_signals=False, close_bot_session=False,
+    ))
+    try:
+        await asyncio.wait_for(asyncio.gather(waiting.wait(), second_poll.wait()), 3)
+        assert offsets[:2] == [None, 2]
+        assert first_actor_started == [1]
+        if ordinary_count >= 100:
+            await asyncio.wait_for(refused.wait(), 3)
+            if notice_fails:
+                assert not other_handled.is_set()
+                assert len(offsets) == 2
+                release.set()
+        await asyncio.wait_for(other_handled.wait(), 3)
+        if not notice_fails:
+            assert not release.is_set()
+        if ordinary_count == 101 and not notice_fails:
+            assert offsets[:3] == [None, 2, 102]
+            assert first_actor_started == [1]
+        if ordinary_count == 100:
+            assert offsets[:4] == [None, 2, 2, 102]
+            assert first_actor_started == [1]
+    finally:
+        release.set()
+        if not polling.done():
+            await asyncio.wait_for(dispatcher.stop_polling(), 3)
+        await asyncio.wait_for(polling, 3)
+        await asyncio.gather(*dispatcher._handle_update_tasks)
+
+    samples = [record.args for record in caplog.records if record.msg == POLLING_BACKLOG]
+    if ordinary_count == 101:
+        full_batches, full_replays, pending_cap = samples[-1]
+        assert full_batches >= 2 and full_replays == 0 and pending_cap >= 1
+    elif ordinary_count == 100:
+        assert samples[-1] == (3, 1, 0)
+    else:
+        assert not samples
+
+
 async def test_polling_menu_opens_while_same_actors_coach_reply_waits(monkeypatch):
     from aiogram.methods import GetMe, GetUpdates, SetMyCommands
     from aiogram.types import Update, User
@@ -252,7 +359,7 @@ async def test_polling_menu_opens_while_same_actors_coach_reply_waits(monkeypatc
         menu_opened.set()
 
     monkeypatch.setattr(telegram.bot.session, "make_request", transport)
-    monkeypatch.setattr(telegram, "run_db", run_db)
+    monkeypatch.setattr(telegram, "run_text_db", run_db)
     monkeypatch.setattr(telegram, "handle_incoming_message", coach)
     monkeypatch.setattr(telegram, "_send_agent_response", AsyncMock())
     monkeypatch.setattr(telegram, "_open_menu", menu)
@@ -285,3 +392,45 @@ async def test_feedback_reports_stored_answer_and_removes_controls(monkeypatch, 
     assert boundary.call_args.kwargs['value'] == 'worse'
     db.commit.assert_called_once(); project.assert_awaited_once_with(10)
     cb.message.answer.assert_not_awaited()
+
+
+async def test_db_queue_expires_waiting_work_and_remains_bounded():
+    from threading import Event
+
+    from app.blocking_db import BlockingLane, DBBusyError
+
+    lane = BlockingLane(1, "queue-test", queued=1, start_timeout=0.08)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    invoked = []
+
+    def held():
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(timeout=3):
+            raise TimeoutError("test did not release DB work")
+
+    worker = asyncio.create_task(lane.run(held))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            waiting = asyncio.create_task(lane.run(invoked.append, "expired"))
+            while lane.available():
+                await asyncio.sleep(0)
+            with pytest.raises(DBBusyError):
+                await lane.run(invoked.append, "overflow")
+            with pytest.raises(DBBusyError):
+                await waiting
+            assert lane.available() == 0
+            with pytest.raises(DBBusyError):
+                await lane.run(invoked.append, "still full")
+            release.set()
+            await worker
+            while lane.available() != 2:
+                await asyncio.sleep(0)
+            await lane.run(invoked.append, "accepted")
+        assert invoked == ["accepted"]
+    finally:
+        release.set()
+        await worker
+        lane.shutdown()

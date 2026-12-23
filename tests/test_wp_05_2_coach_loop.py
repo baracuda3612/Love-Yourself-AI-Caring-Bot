@@ -1,4 +1,4 @@
-"""The first provider response selects work; the second can only voice evidence."""
+"""One model pass selects work. The backend reports the outcome."""
 
 import asyncio
 import json
@@ -158,11 +158,18 @@ async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome
 
     stored = []
     db = Mock()
-    db.add.side_effect = stored.append
+    def insert_receipt(statement):
+        values = statement.compile().params
+        if "telegram_message_id" not in values:
+            return Mock()
+        stored.append((values["text"], values["telegram_message_id"]))
+        return Mock(**{"scalar_one_or_none.return_value": values["telegram_message_id"]})
+
+    db.execute.side_effect = insert_receipt
     db.query.return_value.filter.return_value.with_for_update.return_value.first.side_effect = [
         None if outcome == "account_deleted" else (1,), (1,),
     ]
-    monkeypatch.setattr(telegram, "SessionLocal", lambda: nullcontext(db))
+    monkeypatch.setattr(telegram, "ReceiptSessionLocal", lambda: nullcontext(db))
     monkeypatch.setattr(telegram.session_memory, "append_message", AsyncMock())
     claim = Mock(return_value=True)
     monkeypatch.setattr(access, "outbound_claim", claim)
@@ -189,4 +196,4 @@ async def test_coach_chunk_delivery_checks_send_access_once(monkeypatch, outcome
         "send_failed": [(prefix, 2)],
         "account_deleted": [],
     }
-    assert [(row.text, row.telegram_message_id) for row in stored] == expected[outcome]
+    assert stored == expected[outcome]

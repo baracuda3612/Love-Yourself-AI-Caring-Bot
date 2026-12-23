@@ -47,6 +47,7 @@ OFFSETS = {
 class SetupScreen:
     text: str
     keyboard: InlineKeyboardMarkup | None = None
+    expects_text: bool = False
 
 
 def setup_progress(db, user):
@@ -195,6 +196,7 @@ def render(user, progress, *, hint="", page=None):
     return SetupScreen(
         f"{hint}\n\n{body}" if hint else body,
         InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
+        expects_text=stage in {"TIME", "EDIT_TIME"},
     )
 
 

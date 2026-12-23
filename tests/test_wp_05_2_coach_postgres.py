@@ -33,6 +33,7 @@ def connect(pg_engine, monkeypatch):
 
     monkeypatch.setattr(db, "SessionLocal", session)
     monkeypatch.setattr(telegram, "SessionLocal", session)
+    monkeypatch.setattr(telegram, "ReceiptSessionLocal", session)
     monkeypatch.setattr(orchestrator, "SessionLocal", session)
     monkeypatch.setattr(coach_history, "SessionLocal", session)
     monkeypatch.setattr(assistant_metrics, "_accounting_write", asyncio.Lock())
@@ -215,6 +216,7 @@ async def test_coach_reuses_access_in_ingress_and_plan_reads(connect, monkeypatc
     ("photo", "Який текст на скриншоті?", None),
     ("document", "Поясни це зображення", None),
     ("photo", "Що тут?", "no_notice"),
+    ("photo", "Що тут?", "disabled"),
     ("photo", "Що тут?", "revoked_during_download"),
     ("photo", "Що тут?", "revoked_during_cache_invalidation"),
     ("photo", "Що тут?", "notice_changed_during_cache_invalidation"),
@@ -225,6 +227,11 @@ async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, f
         user, _ = source_plan(session)
         entitlement = acknowledge(session, user) if failure != "no_notice" else None
         chat_id, user_id = user.tg_id, user.id
+        if failure == "disabled":
+            access.set_assistant_enabled(
+                session, deployment_id=session.get(db.AccessEntitlement, entitlement).deployment_id,
+                enabled=False, operator="test",
+            )
         session.commit()
 
     # Static 1 × 1 PNG. Simulate the provider and Telegram transport only.
@@ -286,6 +293,14 @@ async def test_photo_update_through_coach(connect, monkeypatch, kind, caption, f
 
     model = provider(monkeypatch, answer)
     await telegram.dp.feed_update(telegram.bot, update)
+    if failure == "disabled":
+        get_file.assert_not_awaited()
+        model.assert_not_awaited()
+        send.assert_awaited_once_with(telegram._ASSISTANT_DISABLED_REPLY)
+        with connect() as session:
+            assert session.query(db.ChatHistory).filter_by(user_id=user_id).count() == 0
+            assert session.query(db.AssistantTurn).filter_by(user_id=user_id).count() == 0
+        return
     if failure == "no_notice":
         show_privacy.assert_awaited_once()
         get_file.assert_not_awaited()
@@ -507,6 +522,7 @@ async def test_polling_keeps_menu_exercise_and_delivery_live_during_coach_load(c
         elif method.chat_id == delivery_chat and method.text == telegram._COACH_BUSY_REPLY:
             global_refusal.set()
         elif method.chat_id == chat_id:
+            assert method.text == telegram._COACH_BUSY_REPLY
             second_settled.set()
             await resume_refusal.wait()
         sent_message_id += 1
@@ -541,7 +557,7 @@ async def test_polling_keeps_menu_exercise_and_delivery_live_during_coach_load(c
     monkeypatch.setattr(telegram.bot.session, "make_request", transport)
     monkeypatch.setattr(telegram.dp, "_stop_signal", None)
     monkeypatch.setattr(telegram.dp, "_stopped_signal", None)
-    provider(monkeypatch, reply_model)
+    model = provider(monkeypatch, reply_model)
 
     batches.put_nowait([update(1, chat_id, "Перше питання")])
     polling = asyncio.create_task(telegram.dp.start_polling(
@@ -589,6 +605,14 @@ async def test_polling_keeps_menu_exercise_and_delivery_live_during_coach_load(c
             await asyncio.wait_for(telegram.dp.stop_polling(), 5)
         await asyncio.wait_for(polling, 5)
         await asyncio.gather(*telegram.dp._handle_update_tasks)
+
+    assert model.await_count == telegram._COACH_WORKERS
+    with connect() as session:
+        turns = session.query(db.AssistantTurn).join(db.User).filter(
+            db.User.tg_id.in_([chat_id, *other_chats, delivery_chat]),
+        ).all()
+        assert sorted(t.outcome for t in turns) == ["answered"] * telegram._COACH_WORKERS + ["busy", "busy"]
+        assert all(t.telegram_outcome == "acknowledged" for t in turns)
 
 
 @pytest.mark.parametrize("begin_deletion", [False, True])

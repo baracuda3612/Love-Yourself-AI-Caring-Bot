@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.access import AccessDenied
-from app.blocking_db import DBBusyError, run_db
+from app.blocking_db import DBBusyError, coach_effects_lane, run_coach_db
 from app.active_days import resolve_active_days, resolve_timezone
 from app.config import settings
 from app.coach_history import HISTORY_TOOLS, ReplyReference, read_history, read_reply
@@ -286,7 +286,7 @@ async def build_user_context(
 ) -> Dict[str, Any]:
     stm_history = await get_stm_history(user_id)
     pending_hint = await session_memory.get_pending_action(user_id)
-    return await run_db(
+    return await run_coach_db(
         _build_user_context_db, user_id, message_text, stm_history, pending_hint, reply_reference,
         ingress_access=ingress_access,
     )
@@ -757,7 +757,7 @@ async def _execute_assistant_tool(user_id: int, tool_call: dict, context: dict, 
 
     if name in HISTORY_TOOLS:
         try:
-            facts = await run_db(
+            facts = await run_coach_db(
                 read_history, user_id, name,
                 {**arguments, "current_plan_id": context["current_plan_id"]}, recheck,
             )
@@ -796,6 +796,7 @@ async def _run_plan_tool(
     Execute one runtime command and capture its final authoritative outcome.
     Model output must enter through _execute_assistant_tool.
     """
+    run_effect = coach_effects_lane.run if authorize is not None else asyncio.to_thread
     tool_name = str(tool_call.get("name") or "")
     tool_args = tool_call.get("arguments") or {}
     if not isinstance(tool_args, dict):
@@ -850,7 +851,7 @@ async def _run_plan_tool(
     ):
         retained_source = tool_args["_evening_collection_source_id"]
         try:
-            recovery = await asyncio.to_thread(
+            recovery = await run_effect(
                 _recover_retained_switch,
                 user_id,
                 retained_source,
@@ -915,7 +916,7 @@ async def _run_plan_tool(
     try:
         # Runtime handlers reconcile synchronous DB/scheduler/Telegram effects.
         # Keep their worker-owned edit loop outside the polling event loop.
-        result = await asyncio.to_thread(handler, user_id, tool_args)
+        result = await run_effect(handler, user_id, tool_args)
         log_metric("plan_tool_executed", extra={"user_id": user_id, "tool": tool_name})
     except _AssistantContextChanged:
         return _CoachReceipt("rejected", _STALE_ASSISTANT_ACTION_REPLY)
@@ -1061,7 +1062,7 @@ async def _run_plan_tool(
                     activation_args["_authorization"] = {
                         "authorize": partial(authorize, after_evening_save=True),
                     }
-                activation = await asyncio.to_thread(registry[cascade_tool], user_id, activation_args)
+                activation = await run_effect(registry[cascade_tool], user_id, activation_args)
                 if not isinstance(activation, dict) or activation.get("status") != "ok":
                     if (
                         isinstance(activation, dict)
@@ -1205,7 +1206,7 @@ async def handle_incoming_message(
                 return access, is_setup
 
         try:
-            ingress_access, is_setup = await run_db(authorize_standalone_turn)
+            ingress_access, is_setup = await run_coach_db(authorize_standalone_turn)
         except NoticeRequired:
             return _finalize_reply(_NOTICE_REQUIRED_REPLY)
         except AccessDenied:
@@ -1251,7 +1252,7 @@ async def handle_incoming_message(
         # Mark the provider attempt only after slow input and context work.
         # A crash before this boundary leaves no charge or reservation behind.
         try:
-            reservation = await run_db(
+            reservation = await run_coach_db(
                 assistant_metrics.reserve_provider_call, trace.session_factory,
                 trace.turn_id, settings.AI_ASSISTANT_MODEL, deployment_id=context_payload["access"][0],
             )

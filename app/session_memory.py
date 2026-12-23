@@ -1,11 +1,11 @@
 """PostgreSQL conversation authority with a bounded disposable Redis snapshot."""
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 
 from app.access import environment
+from app.blocking_db import DBBusyError, run_coach_db
 from app.redis_client import create_redis_client, create_sync_redis_client
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,10 @@ class SessionMemory:
                         self.cache.set(self._pending_action_key(user_id), action, ex=max(1,min(ttl_seconds,3600)))
             except Exception:
                 logger.warning('pending_action_write_failed')
-        await asyncio.to_thread(write)
+        try:
+            await run_coach_db(write)
+        except DBBusyError:
+            logger.warning('pending_action_write_failed')
 
     async def get_pending_action(self, user_id):
         if user_id is not None and self.redis is not None:
@@ -98,7 +101,7 @@ class SessionMemory:
                     except Exception:
                         logger.warning('conversation_cache_rebuild_failed')
                 return messages
-        return await asyncio.to_thread(read_and_rebuild)
+        return await run_coach_db(read_and_rebuild)
 
     async def get_last_bot_message(self, user_id):
         for msg in reversed(await self.get_recent_messages(user_id)):
