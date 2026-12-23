@@ -33,6 +33,7 @@ def connect(pg_engine, monkeypatch):
 
     monkeypatch.setattr(db, "SessionLocal", session)
     monkeypatch.setattr(telegram, "SessionLocal", session)
+    monkeypatch.setattr(telegram, "ReceiptSessionLocal", session)
     monkeypatch.setattr(orchestrator, "SessionLocal", session)
     monkeypatch.setattr(coach_history, "SessionLocal", session)
     monkeypatch.setattr(assistant_metrics, "_accounting_write", asyncio.Lock())

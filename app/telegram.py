@@ -17,6 +17,7 @@ from aiogram.dispatcher.flags import get_flag
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from sqlalchemy import text as sql_text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError, TimeoutError as SQLTimeoutError
 
@@ -24,8 +25,8 @@ from app.coach_history import ImageReference, ReplyReference, read_image_referen
 from app.coach_images import IMAGE_MIME_TYPES, load_coach_image
 
 from app.config import settings
-from app.blocking_db import DBBusyError, run_coach_db, run_db, run_text_db, schedule_effects_lane
-from app.db import AIPlan, AIPlanDay, AIPlanStep, ChatHistory, MenuInput, SessionLocal, User, UserEvent, UserProfile
+from app.blocking_db import BlockingLane, DBBusyError, run_coach_db, run_db, run_text_db, schedule_effects_lane
+from app.db import AIPlan, AIPlanDay, AIPlanStep, ChatHistory, MenuInput, ReceiptSessionLocal, SessionLocal, User, UserEvent, UserProfile
 from app import assistant_metrics, menu_input, onboarding, user_menu
 from app.logging import assistant_phases
 from app.orchestrator import CoachIngressAccess, handle_incoming_message, session_memory
@@ -196,6 +197,8 @@ _COACH_WORKERS = settings.AI_ASSISTANT_CONCURRENT_TURNS
 _ASSISTANT_REFUSAL_WORKERS = 8
 _ASSISTANT_REFUSAL_PENDING_LIMIT = 100
 _COACH_SEND_TIMEOUT = 10
+_COACH_HISTORY_RETRY_DELAYS = (0, 1, 3)
+_coach_history_receipts = BlockingLane(2, "coach-history-receipt", queued=48, start_timeout=5)
 _COACH_BUSY_REPLY = "ШІ-асистент зараз зайнятий. Спробуй трохи пізніше."
 _ASSISTANT_DISABLED_REPLY = "ШІ-асистент у цій групі недоступний. Скористайся кнопками меню."
 _coach_active: set[int] = set()
@@ -1507,7 +1510,9 @@ async def handle_task_feedback(callback_query: CallbackQuery):
 
 
 def _save_coach_reply(user_id, chat_id, message_id, reply_text, image_origin_id):
-    with SessionLocal() as db:
+    with ReceiptSessionLocal() as db:
+        db.execute(sql_text("SET LOCAL lock_timeout = '3s'"))
+        db.execute(sql_text("SET LOCAL statement_timeout = '10s'"))
         # Share the account row lock used by erasure.
         owner = db.query(User.id).filter(User.id == user_id, User.is_active.is_(True)).with_for_update().first()
         if owner is None:
@@ -1523,22 +1528,27 @@ def _save_coach_reply(user_id, chat_id, message_id, reply_text, image_origin_id)
 
 
 async def _record_coach_reply(user_id, chat_id, sent, text, image_origin_id, part):
+    trace = assistant_metrics.current_turn.get()
     sent_id = getattr(sent, "message_id", None)
     if type(sent_id) is not int or sent_id <= 0 or getattr(getattr(sent, "chat", None), "id", None) != chat_id:
+        if trace is not None:
+            trace.history_outcome = "identity_missing"
         assistant_phases.event("history_identity_missing", part)
         return False
+    receipt = (user_id, chat_id, sent_id, text, image_origin_id)
+    if trace is not None:
+        trace.history_outcome = "interrupted"
     try:
-        try:
-            result = await run_coach_db(_save_coach_reply, user_id, chat_id, sent_id, text, image_origin_id)
-        except (DBBusyError, OperationalError, SQLTimeoutError):
-            # Retry only the idempotent DB write. A commit with a lost response
-            # cannot make the reply get sent a second time.
-            result = await run_coach_db(_save_coach_reply, user_id, chat_id, sent_id, text, image_origin_id)
+        result = await _persist_coach_reply(receipt)
     except Exception as exc:
+        if trace is not None:
+            trace.history_outcome = "unconfirmed"
         assistant_phases.event("history_failed", part)
         logger.warning("assistant_history_write_failed type=%s", type(exc).__name__)
         return False
 
+    if trace is not None:
+        trace.history_outcome = "owner_unavailable" if result == "history_owner_unavailable" else "stored"
     assistant_phases.event(result, part)
     if result == "history_stored":
         try:
@@ -1547,6 +1557,21 @@ async def _record_coach_reply(user_id, chat_id, sent, text, image_origin_id, par
             assistant_phases.event("history_cache_failed", part)
             logger.warning("assistant_history_cache_failed type=%s", type(exc).__name__)
     return result != "history_owner_unavailable"
+
+
+async def _persist_coach_reply(receipt):
+    # Allow a short recovery window without occupying a worker or holding a DB
+    # transaction. Every attempt uses the same Telegram message identity.
+    delays = iter(_COACH_HISTORY_RETRY_DELAYS)
+    while True:
+        try:
+            return await _coach_history_receipts.run(_save_coach_reply, *receipt)
+        except (DBBusyError, OperationalError, SQLTimeoutError):
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            if delay:
+                await asyncio.sleep(delay)
 
 
 async def _send_agent_response(

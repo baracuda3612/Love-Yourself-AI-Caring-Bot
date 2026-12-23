@@ -110,6 +110,7 @@ class TurnTrace:
     outcome: str = "interrupted"
     fallback: bool = False
     telegram_outcome: str | None = None
+    history_outcome: str | None = None
     model_start_ms: int | None = None
     tool_decision_ms: int | None = None
     backend_ms: int | None = None
@@ -276,6 +277,7 @@ def persist_trace(session_factory, turn_id, trace, total_ms):
     with session_factory() as db:
         db.execute(update(AssistantTurn).where(AssistantTurn.id == turn_id).values(
             outcome=trace.outcome, fallback=trace.fallback, telegram_outcome=trace.telegram_outcome,
+            history_outcome=trace.history_outcome,
             model_start_ms=trace.model_start_ms, tool_decision_ms=trace.tool_decision_ms,
             backend_ms=trace.backend_ms, telegram_ack_ms=trace.telegram_ack_ms, total_ms=total_ms,
         ))

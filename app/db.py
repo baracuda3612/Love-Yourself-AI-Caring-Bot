@@ -57,7 +57,7 @@ ReceiptSessionLocal = sessionmaker(bind=receipt_engine, autoflush=False, expire_
 Base = declarative_base()
 logger = logging.getLogger(__name__)
 
-EXPECTED_ALEMBIC_REVISION = "20261203_assistant_metrics"
+EXPECTED_ALEMBIC_REVISION = "20261223_reply_history"
 
 
 class SchemaVersionError(RuntimeError):
@@ -1097,6 +1097,7 @@ class AssistantTurn(Base):
     outcome = Column(String(32), nullable=False)
     fallback = Column(Boolean, nullable=False, server_default=text("false"))
     telegram_outcome = Column(String(32))
+    history_outcome = Column(String(32))
     model_start_ms = Column(Integer)
     tool_decision_ms = Column(Integer)
     backend_ms = Column(Integer)

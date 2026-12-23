@@ -317,23 +317,29 @@ async def test_pilot_last_reserve_and_unpriced_timeouts(connect, monkeypatch, se
         assert view["model_call_count"] == 0
 
 
-@pytest.mark.parametrize("commit_before_failure", [False, True])
+@pytest.mark.parametrize("case, attempts, outcome", [
+    ("outage", 4, "unconfirmed"),
+    ("recovered", 3, "stored"),
+    ("ambiguous_commit", 2, "stored"),
+])
 async def test_history_failure_after_ack_never_replies_again(member, sent, connect, monkeypatch, caplog,
-                                                              commit_before_failure):
+                                                              case, attempts, outcome):
     from app.blocking_db import DBBusyError
+    from app.coach_history import ReplyReference, read_reply
     from app.logging import assistant_phases
 
     actor, user_id, _ = member
     monkeypatch.setattr(assistant_phases.logger, "handlers", [])
     monkeypatch.setattr(assistant_phases.logger, "propagate", True)
+    monkeypatch.setattr(telegram, "_COACH_HISTORY_RETRY_DELAYS", (0, 0.01, 0.01))
     save = telegram._save_coach_reply
     writes = []
 
     def fail_receipt(*args):
         writes.append(args[2])
-        if commit_before_failure and len(writes) == 1:
+        if case == "ambiguous_commit" and len(writes) == 1:
             assert save(*args) == "history_stored"
-        elif commit_before_failure:
+        elif case != "outage" and len(writes) >= attempts:
             return save(*args)
         raise DBBusyError("injected after transport ACK")
 
@@ -342,19 +348,51 @@ async def test_history_failure_after_ack_never_replies_again(member, sent, conne
     with caplog.at_level("INFO", logger=assistant_phases.__name__):
         await send_update(actor, 1, "Приватний синтетичний вхід")
     model.assert_awaited_once()
-    assert writes == [1000, 1000]
+    assert writes == [1000] * attempts
     assert [reply.text for reply, _ in sent] == ["Коротка відповідь Coach"]
     with connect() as session:
         history = session.query(db.ChatHistory).filter_by(user_id=user_id, role="assistant").all()
-        assert [row.telegram_message_id for row in history] == ([1000] if commit_before_failure else [])
-        assert session.query(db.AssistantTurn).filter_by(user_id=user_id).one().telegram_outcome == "acknowledged"
+        assert [row.telegram_message_id for row in history] == ([1000] if outcome == "stored" else [])
+        reference = ReplyReference(chat_id=actor, message_id=1000)
+        expected_reply = ({"kind": "assistant", "text": "Коротка відповідь Coach"}
+                          if outcome == "stored" else {"kind": "unavailable"})
+        assert read_reply(session, session.get(db.User, user_id), reference) == expected_reply
+        view = assistant_metrics.report(session, user_id, datetime.now(timezone.utc) - timedelta(minutes=1),
+                                        datetime.now(timezone.utc) + timedelta(minutes=1))
+        turn, = view["messages"]
+        assert turn["telegram_outcome"] == "acknowledged"
+        assert turn["history_outcome"] == outcome
     phases = [rec.args for rec in caplog.records if rec.msg == assistant_phases.PHASE_EVENT]
+    history_phase = {"outage": "history_failed", "recovered": "history_stored",
+                     "ambiguous_commit": "history_duplicate"}[case]
     assert [phase for phase, *_ in phases] == [
-        "receive", "admitted", "send", "ack", "history_duplicate" if commit_before_failure else "history_failed",
+        "receive", "admitted", "send", "ack", history_phase,
     ]
     assert len({trace_id for _, trace_id, _, _ in phases}) == 1
     assert "Приватний синтетичний вхід" not in caplog.text
     assert "Коротка відповідь Coach" not in caplog.text
+
+
+async def test_ack_history_can_write_while_coach_db_refuses_more_work(member, sent, connect, monkeypatch):
+    from app.blocking_db import DBBusyError
+
+    actor, user_id, _ = member
+    answer = telegram._answer_coach
+
+    async def ack_then_saturate(*args, **kwargs):
+        reply = await answer(*args, **kwargs)
+        monkeypatch.setattr(telegram, "run_coach_db", AsyncMock(side_effect=DBBusyError))
+        return reply
+
+    monkeypatch.setattr(telegram, "_answer_coach", ack_then_saturate)
+    model = provider(monkeypatch, AsyncMock(return_value=terra_response()))
+    await send_update(actor, 1, "Короткий запит")
+    model.assert_awaited_once()
+    assert [reply.message_id for reply, _ in sent] == [1000]
+    with connect() as session:
+        assert session.query(db.ChatHistory).filter_by(user_id=user_id, role="assistant").one().telegram_message_id == 1000
+        turn = session.query(db.AssistantTurn).filter_by(user_id=user_id).one()
+        assert (turn.telegram_outcome, turn.history_outcome) == ("acknowledged", "stored")
 
 
 @pytest.mark.parametrize("cold", [False, True])
