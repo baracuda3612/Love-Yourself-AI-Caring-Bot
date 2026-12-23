@@ -383,6 +383,8 @@ B4 Deployment access, privacy minimum, onboarding, and deterministic controls
    ↓
 B5 AI assistant integration and bounded agency
    ↓
+WP-SCALE-02 Scheduled delivery and participant interaction capacity
+   ↓
 B7 Telemetry, cycle summary, aggregation, and founder reporting
    ↓
 B8 Security hardening, legacy closure, documentation, and tooling cleanup
@@ -392,7 +394,9 @@ B9 Full-system verification and isolated testnet release
 B10 Company production gate and controlled launch
 ```
 
-The MVP path moves from B5 to B7 after WP-05.4. B6 remains in the backlog.
+After WP-05.4 closes B5, the MVP path passes through the mandatory
+[WP-SCALE-02 annex](work_packages/WP-SCALE-02_annex.md) before B7.
+B6 remains in the backlog.
 Event tables are designed under B1, populated by shipped feature paths, and
 reconciled and reported under B7.
 
@@ -427,10 +431,11 @@ package does not become `READY` until every listed package/gate is satisfied.
 | `WP-05.2` | `WP-05.1`, `WP-02.2`, `WP-SCALE-01` annex closure |
 | `WP-05.3` | `WP-05.2`, `WP-04.2`, `DG-04` disposition |
 | `WP-05.4` | `WP-05.1…05.3` |
+| `WP-SCALE-02` annex | Founder-merged `WP-05.4`; verify the scheduled delivery and participant-action paths from `WP-03.4`, `WP-03.5` and `WP-SCALE-01` |
 | `WP-06.1` (deferred) | `WP-01.4`, `WP-03.1`, `WP-03.3`, `WP-04.1` |
 | `WP-06.2` (deferred) | `WP-06.1`, `WP-03.4`, `WP-04.3`, `WP-05.2` |
 | `WP-06.3` (deferred) | `WP-06.2`, `WP-01.4`, `WP-04.2` |
-| `WP-07.1` | authoritative feature paths from `WP-02.2`, `WP-03.4`, `WP-04.3`, `WP-05.3` |
+| `WP-07.1` | `WP-SCALE-02` annex closure; authoritative feature paths from `WP-02.2`, `WP-03.4`, `WP-04.3`, `WP-05.3` |
 | `WP-07.2` | `WP-07.1` reconciled facts |
 | `WP-07.3` | `WP-01.4`, `WP-04.2`, `WP-07.1` |
 | `WP-07.4` | `WP-03.5`, `WP-07.1` |
@@ -440,7 +445,7 @@ package does not become `READY` until every listed package/gate is satisfied.
 | `WP-09.1` | MVP implementation in B1–B5, B7 and B8 complete enough for a release candidate |
 | `WP-09.2` | `WP-08.2`; stable runtime responsibilities |
 | `WP-09.3` | `WP-01.1`, `WP-00.4`, `WP-08.2`, `WP-09.1` |
-| `WP-09.4` | `WP-09.1…09.3`, `DG-03`, required media assets |
+| `WP-09.4` | `WP-09.1…09.3`, `DG-03`, required media assets and the repeatable scenarios handed off by `WP-SCALE-02` |
 | `WP-10.1` | `WP-04.1`, `WP-04.2`, `WP-07.3`, `WP-09.4`, `DG-06…07` |
 | `WP-10.2` | `WP-10.1`, `WP-09.4` verified release candidate |
 | `WP-10.3` | `WP-10.2`, `WP-09.3`, Gate G4 |
@@ -1234,8 +1239,9 @@ production capacity remain `NOT_PROVEN`.
 
 ## 11. Block 5 — AI assistant integration and bounded agency
 
-**Status:** `IN PROGRESS` for integration. WP-05.1–05.3 are verified.
-WP-05.4 remains open.
+**Status:** `VERIFIED` for integration. WP-05.1–05.4 are complete.
+The founder closed B5 by merging [PR #283](https://github.com/baracuda3612/Love-Yourself-AI-Caring-Bot/pull/283)
+on 2026-12-23 (`7b176a2`). Device and release-load acceptance remains in WP-09.4.
 
 **Depends on:** canonical services from B2 and access/context from B4  
 **Objective:** make the AI assistant reactive, grounded, secure, and non-essential to core
@@ -1402,7 +1408,8 @@ WP-09.4 owns device and release-load acceptance.
 
 ### WP-05.4 — AI assistant acceptance and regression suite
 
-**Status:** `READY` for execution planning. WP-05.1…05.3 are integrated.
+**Status:** `VERIFIED` for integration in founder-merged [PR #283](https://github.com/baracuda3612/Love-Yourself-AI-Caring-Bot/pull/283)
+(`7b176a2`, 2026-12-23). See the [acceptance evidence and limits](work_packages/WP-05.4_evidence.md#закриття-інтеграції).
 
 Verify resolved and preserved behavior as well as new work:
 
@@ -1426,6 +1433,17 @@ Verify resolved and preserved behavior as well as new work:
 * AI assistant can only request authorized bounded operations;
 * no failed backend action is voiced as success;
 * usage/cost is observable without storing conversation content.
+
+---
+
+## WP-SCALE-02 annex — Scheduled delivery and participant interaction capacity
+
+**Status:** `READY` for baseline diagnosis. Mandatory after B5 and before B7.
+The [annex](work_packages/WP-SCALE-02_annex.md) owns scheduled-delivery and
+participant-action throughput, and the visible correctness of Coach replies
+when an exercise result changes during the turn. Use 50 and 100 concurrent
+exercise actions for the B7 gate. Larger waves are exploratory. WP-09.4 owns
+verification on the pinned release artifact with live transport and devices.
 
 ---
 
@@ -1515,7 +1533,7 @@ onboarding and menu design applies when the deferred B6 work resumes.
 ## 13. Block 7 — Telemetry, aggregation, cycle summary, and founder reporting
 
 **Status:** `NOT STARTED`  
-**Depends on:** authoritative MVP feature paths from B2–B5
+**Depends on:** authoritative MVP feature paths from B2–B5 and WP-SCALE-02 annex closure
 
 **Objective:** make beta evidence truthful, privacy-bounded, and reconcilable.
 
@@ -1780,6 +1798,9 @@ See [the acceptance scenarios](work_packages/WP-04.3_acceptance_followups.md).
 * duplicate tap/update and stale callback;
 * Telegram timeout, GIF failure, OpenAI outage, Redis outage, database outage,
   SIGTERM during delivery, restart between side effects, and restored database;
+* rerun the [WP-SCALE-02 scenarios](work_packages/WP-SCALE-02_annex.md) on the
+  pinned release artifact. Record delivery cohort size, concurrent actions,
+  and live transport latency separately;
 * delivery burst at twice the largest expected launch cohort;
 * exact release checklist with recorded evidence.
 
@@ -2056,11 +2077,12 @@ block exit gate passes.
   - [x] WP-04.2 — Implement the minimum privacy and data-rights lifecycle
   - [x] WP-04.3 — Implement deterministic onboarding and user menu
 - [x] WP-SCALE-01 annex — Repair verified bottlenecks in completed packages
-- [ ] B5 — AI assistant integration and bounded agency
+- [x] B5 — AI assistant integration and bounded agency
   - [x] WP-05.1 — Build canonical AI assistant context and plan-aware tool exposure
   - [x] WP-05.2 — Implement the bounded tool-result loop
   - [x] WP-05.3 — Add failure, privacy, concurrency, and cost boundaries
-  - [ ] WP-05.4 — AI assistant acceptance and regression suite
+  - [x] WP-05.4 — AI assistant acceptance and regression suite
+- [ ] WP-SCALE-02 annex — Scheduled delivery and participant interaction capacity
 - B6 — Independent exercise-on-demand channel. `DEFERRED` outside MVP.
   - WP-06.1–06.3 remain in the B6 backlog.
 - [ ] B7 — Telemetry, aggregation, cycle summary, and founder reporting
@@ -2087,9 +2109,9 @@ block exit gate passes.
 
 | Field | Value |
 |---|---|
-| Last completed package | [WP-05.3 — failure, privacy, concurrency, and cost boundaries](work_packages/WP-05.3_evidence.md#закриття-інтеграції), merged in PR #281 as `2cb526e`. |
-| Next package | [WP-05.4 — AI assistant acceptance and regression suite](#wp-054--ai-assistant-acceptance-and-regression-suite). `READY` for execution planning. B5 remains `IN PROGRESS`. |
-| Next action | Run the WP-05.4 regression suite against integrated WP-05.1…05.3. After WP-05.4 the MVP path moves to B7. |
+| Last completed package | [WP-05.4 — AI assistant acceptance and regression suite](work_packages/WP-05.4_evidence.md#закриття-інтеграції), merged in [PR #283](https://github.com/baracuda3612/Love-Yourself-AI-Caring-Bot/pull/283) as `7b176a2`. B5 is `VERIFIED` for integration. |
+| Next package | [WP-SCALE-02 — Scheduled delivery and participant interaction capacity](work_packages/WP-SCALE-02_annex.md). `READY` for baseline diagnosis. |
+| Next action | Measure the current implementation, reproduce the stale-reply sequence and agree on repair scope with the founder. Close WP-SCALE-02 before starting WP-07.1. |
 | Open release acceptance | Read [A43-01…06](work_packages/WP-04.3_acceptance_followups.md) when preparing WP-09.1, WP-09.3, WP-09.4, WP-10.1, WP-10.2 and WP-10.3. Carry each assigned scenario and its expected result and evidence into the owning WP plan. G1/G3/G4 and the applicable medical/device gates remain in force. |
 
 ### Private founder log
